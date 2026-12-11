@@ -141,9 +141,13 @@ struct RelayPermissionsView: View {
             Button("撤回して削除", role: .destructive) {
                 Task {
                     isProcessingAction = true
-                    await RelayApprovalCoordinator.shared.revokeConsentAndDeleteRelayData()
-                    isProcessingAction = false
-                    statusBanner = .success("同意を撤回し、リレー上のデータを削除しました。")
+                    defer { isProcessingAction = false }
+                    do {
+                        try await RelayApprovalCoordinator.shared.revokeConsentAndDeleteRelayData()
+                        statusBanner = .success("同意を撤回し、リレー上のデータを削除しました。")
+                    } catch {
+                        statusBanner = .error("同意の撤回またはリレー上のデータ削除に失敗しました: \(error.localizedDescription)")
+                    }
                 }
             }
         } message: {
