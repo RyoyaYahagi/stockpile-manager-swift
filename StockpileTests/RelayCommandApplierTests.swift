@@ -315,7 +315,8 @@ struct RelayCommandApplierTests {
 
         let t0 = Date(timeIntervalSince1970: 1_765_000_000)
         let tDelete = Date(timeIntervalSince1970: 1_765_000_060)
-        let item = Item(name: "ツナ缶", quantity: 5, family: family)
+        let item = Item(name: "ツナ缶", quantity: 5)
+        item.family = family
         item.markUpdated(at: t0)
         context.insert(item)
         try context.save()
