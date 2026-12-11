@@ -92,43 +92,43 @@ struct RelayDiagnosticsResponse: Codable, Equatable, Sendable {
         let notifier = try container.decodeIfPresent(NotifierSection.self, forKey: .notifier)
 
         self.snapshotCached =
-            stockpile?.snapshotCached
+            try stockpile?.snapshotCached
             ?? stockpile?.snapshot?.cached
-            ?? (try container.decodeIfPresent(Bool.self, forKey: .snapshotCached))
+            ?? container.decodeIfPresent(Bool.self, forKey: .snapshotCached)
             ?? false
 
         self.snapshotGeneratedAt =
-            stockpile?.snapshotGeneratedAt
+            try stockpile?.snapshotGeneratedAt
             ?? stockpile?.snapshot?.generatedAt
-            ?? (try container.decodeIfPresent(String.self, forKey: .snapshotGeneratedAt))
+            ?? container.decodeIfPresent(String.self, forKey: .snapshotGeneratedAt)
 
         self.snapshotAgeSeconds =
-            stockpile?.snapshotAgeSeconds
+            try stockpile?.snapshotAgeSeconds
             ?? stockpile?.snapshot?.ageSeconds
-            ?? (try container.decodeIfPresent(Int.self, forKey: .snapshotAgeSeconds))
+            ?? container.decodeIfPresent(Int.self, forKey: .snapshotAgeSeconds)
 
         self.pendingCommandsCount =
-            stockpile?.pendingCommandsCount
-            ?? (try container.decodeIfPresent(Int.self, forKey: .pendingCommandsCount))
+            try stockpile?.pendingCommandsCount
+            ?? container.decodeIfPresent(Int.self, forKey: .pendingCommandsCount)
             ?? 0
 
         self.consentEnabled =
-            stockpile?.consentEnabled
-            ?? (try container.decodeIfPresent(Bool.self, forKey: .consentEnabled))
+            try stockpile?.consentEnabled
+            ?? container.decodeIfPresent(Bool.self, forKey: .consentEnabled)
             ?? false
 
         self.killSwitch =
-            stockpile?.killSwitch
-            ?? (try container.decodeIfPresent(Bool.self, forKey: .killSwitch))
+            try stockpile?.killSwitch
+            ?? container.decodeIfPresent(Bool.self, forKey: .killSwitch)
             ?? false
 
         self.notifierProvider =
-            notifier?.provider
-            ?? (try container.decodeIfPresent(String.self, forKey: .notifierProvider))
+            try notifier?.provider
+            ?? container.decodeIfPresent(String.self, forKey: .notifierProvider)
 
         self.notifierConfigured =
-            notifier?.configured
-            ?? (try container.decodeIfPresent(Bool.self, forKey: .notifierConfigured))
+            try notifier?.configured
+            ?? container.decodeIfPresent(Bool.self, forKey: .notifierConfigured)
             ?? false
     }
 
@@ -565,8 +565,8 @@ private struct PendingCommandWireItem: Decodable {
         if let envelope = try container.decodeIfPresent(RelayCommandEnvelope.self, forKey: .envelope) {
             let expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
             let state =
-                (try container.decodeIfPresent(RelayCommandStatus.self, forKey: .state))
-                ?? (try container.decodeIfPresent(RelayCommandStatus.self, forKey: .status))
+                try container.decodeIfPresent(RelayCommandStatus.self, forKey: .state)
+                ?? container.decodeIfPresent(RelayCommandStatus.self, forKey: .status)
                 ?? .pendingApproval
             self.pendingItem = RelayPendingItem(envelope: envelope, expiresAt: expiresAt, state: state)
             return
@@ -581,8 +581,8 @@ private struct PendingCommandWireItem: Decodable {
         let idempotencyKey = try container.decodeIfPresent(String.self, forKey: .idempotencyKey)
         let expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
         let state =
-            (try container.decodeIfPresent(RelayCommandStatus.self, forKey: .state))
-            ?? (try container.decodeIfPresent(RelayCommandStatus.self, forKey: .status))
+            try container.decodeIfPresent(RelayCommandStatus.self, forKey: .state)
+            ?? container.decodeIfPresent(RelayCommandStatus.self, forKey: .status)
             ?? .pendingApproval
 
         let envelope = RelayCommandEnvelope(
