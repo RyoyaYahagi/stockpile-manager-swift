@@ -319,44 +319,44 @@ private final class MockRelayAPIClientForPermTests: RelayAPIClientProtocol, @unc
         killSwitch: Bool,
         permissions: [String: String]
     ) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        syncedPermissionsHistory.append(
-            SyncPermissionsCall(
-                consentEnabled: consentEnabled,
-                killSwitch: killSwitch,
-                permissions: permissions
+        lock.withLock {
+            syncedPermissionsHistory.append(
+                SyncPermissionsCall(
+                    consentEnabled: consentEnabled,
+                    killSwitch: killSwitch,
+                    permissions: permissions
+                )
             )
-        )
+        }
     }
 
     func pushSnapshot(baseURL: URL, authToken: String?, data: Data) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        pushSnapshotCallCount += 1
+        lock.withLock {
+            pushSnapshotCallCount += 1
+        }
     }
 
     func fetchPendingCommands(baseURL: URL, authToken: String?) async throws -> [RelayPendingItem] {
-        lock.lock()
-        defer { lock.unlock() }
-        return pendingToReturn
+        lock.withLock {
+            pendingToReturn
+        }
     }
 
     func submitCommandResult(baseURL: URL, authToken: String?, result: RelayCommandResult) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        singleSubmittedResults.append(result)
+        lock.withLock {
+            singleSubmittedResults.append(result)
+        }
     }
 
     func submitBatchResults(baseURL: URL, authToken: String?, results: [RelayCommandResult]) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        batchSubmittedResults.append(results)
+        lock.withLock {
+            batchSubmittedResults.append(results)
+        }
     }
 
     func deleteRelayData(baseURL: URL, authToken: String?) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        deleteRelayDataCallCount += 1
+        lock.withLock {
+            deleteRelayDataCallCount += 1
+        }
     }
 }

@@ -334,9 +334,9 @@ private final class MockRelayAPIClientForSnapshotTests: RelayAPIClientProtocol, 
     ) async throws {}
 
     func pushSnapshot(baseURL: URL, authToken: String?, data: Data) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        pushedPayloads.append(data)
+        lock.withLock {
+            pushedPayloads.append(data)
+        }
     }
 
     func fetchPendingCommands(baseURL: URL, authToken: String?) async throws -> [RelayPendingItem] {

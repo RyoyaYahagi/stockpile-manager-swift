@@ -826,27 +826,27 @@ private final class MockRelayAPIClientForApplierTests: RelayAPIClientProtocol, @
     ) async throws {}
 
     func pushSnapshot(baseURL: URL, authToken: String?, data: Data) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        pushCount += 1
+        lock.withLock {
+            pushCount += 1
+        }
     }
 
     func fetchPendingCommands(baseURL: URL, authToken: String?) async throws -> [RelayPendingItem] {
-        lock.lock()
-        defer { lock.unlock() }
-        return pendingToReturn
+        lock.withLock {
+            pendingToReturn
+        }
     }
 
     func submitCommandResult(baseURL: URL, authToken: String?, result: RelayCommandResult) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        singleSubmitted.append(result)
+        lock.withLock {
+            singleSubmitted.append(result)
+        }
     }
 
     func submitBatchResults(baseURL: URL, authToken: String?, results: [RelayCommandResult]) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        batchSubmitted.append(results)
+        lock.withLock {
+            batchSubmitted.append(results)
+        }
     }
 
     func deleteRelayData(baseURL: URL, authToken: String?) async throws {}
