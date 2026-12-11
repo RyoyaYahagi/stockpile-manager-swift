@@ -3,26 +3,61 @@ import SwiftData
 
 /// 現在の家族に属する備蓄品・収納場所の絞り込みと、保存＋同期の共通処理
 enum InventoryStore {
-    static func scopedItems(_ items: [Item], family: Family?) -> [Item] {
-        guard let family else {
-            return deduplicated(items.filter { $0.family == nil })
+    static func scopedItems(
+        _ items: [Item],
+        family: Family?,
+        includeDeleted: Bool = false
+    ) -> [Item] {
+        let scoped: [Item]
+        if let family {
+            let familyItems = deduplicated(items.filter { $0.family?.id == family.id })
+            if !familyItems.isEmpty || family.prefersStrictCloudKitScoping {
+                scoped = familyItems
+            } else {
+                scoped = deduplicated(items.filter { $0.family == nil })
+            }
+        } else {
+            scoped = deduplicated(items.filter { $0.family == nil })
         }
-        let familyItems = deduplicated(items.filter { $0.family?.id == family.id })
-        if !familyItems.isEmpty || family.prefersStrictCloudKitScoping {
-            return familyItems
-        }
-        return deduplicated(items.filter { $0.family == nil })
+        return includeDeleted ? scoped : scoped.filter(\.isActive)
     }
 
-    static func scopedBags(_ bags: [Bag], family: Family?) -> [Bag] {
-        guard let family else {
-            return deduplicated(bags.filter { $0.family == nil })
+    static func scopedBags(
+        _ bags: [Bag],
+        family: Family?,
+        includeDeleted: Bool = false
+    ) -> [Bag] {
+        let scoped: [Bag]
+        if let family {
+            let familyBags = deduplicated(bags.filter { $0.family?.id == family.id })
+            if !familyBags.isEmpty || family.prefersStrictCloudKitScoping {
+                scoped = familyBags
+            } else {
+                scoped = deduplicated(bags.filter { $0.family == nil })
+            }
+        } else {
+            scoped = deduplicated(bags.filter { $0.family == nil })
         }
-        let familyBags = deduplicated(bags.filter { $0.family?.id == family.id })
-        if !familyBags.isEmpty || family.prefersStrictCloudKitScoping {
-            return familyBags
+        return includeDeleted ? scoped : scoped.filter(\.isActive)
+    }
+
+    static func scopedCustomCategories(
+        _ categories: [CustomCategory],
+        family: Family?,
+        includeDeleted: Bool = false
+    ) -> [CustomCategory] {
+        let scoped: [CustomCategory]
+        if let family {
+            let familyCategories = deduplicated(categories.filter { $0.family?.id == family.id })
+            if !familyCategories.isEmpty || family.prefersStrictCloudKitScoping {
+                scoped = familyCategories
+            } else {
+                scoped = deduplicated(categories.filter { $0.family == nil })
+            }
+        } else {
+            scoped = deduplicated(categories.filter { $0.family == nil })
         }
-        return deduplicated(bags.filter { $0.family == nil })
+        return includeDeleted ? scoped : scoped.filter(\.isActive)
     }
 
     /// 安心度の内訳

@@ -41,11 +41,13 @@ final class Item {
     var locationNote: String?
     /// ジャンル（`ItemCategory.rawValue`）。未設定の既存データは表示時に推定する。
     var category: String?
+    var customCategoryId: UUID? = nil
     var notified30: Bool = false
     var notified7: Bool = false
     var notified1: Bool = false
     var createdAt: Date = Date()
     var updatedAt: Date = Date.distantPast
+    var deletedAt: Date? = nil
     
     var family: Family?
     var bag: Bag?
@@ -56,7 +58,9 @@ final class Item {
         quantity: Int = 1,
         expiryDate: Date? = nil,
         locationNote: String? = nil,
-        category: String? = nil
+        category: String? = nil,
+        customCategoryId: UUID? = nil,
+        deletedAt: Date? = nil
     ) {
         self.id = UUID()
         self.name = name
@@ -65,11 +69,21 @@ final class Item {
         self.expiryDate = expiryDate
         self.locationNote = locationNote
         self.category = category
+        self.customCategoryId = customCategoryId
         self.notified30 = false
         self.notified7 = false
         self.notified1 = false
         self.createdAt = Date()
         self.updatedAt = createdAt
+        self.deletedAt = deletedAt
+    }
+
+    var isDeleted: Bool {
+        deletedAt != nil
+    }
+
+    var isActive: Bool {
+        deletedAt == nil
     }
 
     /// 表示に使うジャンル。保存値 → 品名からの推定 → その他の順で決める。
