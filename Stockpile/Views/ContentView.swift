@@ -6,6 +6,22 @@ extension Notification.Name {
     static let didTapNotification = Notification.Name("didTapNotification")
     static let didAcceptCloudKitShare = Notification.Name("didAcceptCloudKitShare")
     static let didDetectCloudKitConflict = Notification.Name("didDetectCloudKitConflict")
+    static let didReceiveRelayDeepLink = Notification.Name("didReceiveRelayDeepLink")
+}
+
+@MainActor
+enum RelayDeepLinkRelay {
+    private static var pendingDeepLink: RelayDeepLink?
+
+    static func storeAndPost(_ deepLink: RelayDeepLink) {
+        pendingDeepLink = deepLink
+        NotificationCenter.default.post(name: .didReceiveRelayDeepLink, object: nil)
+    }
+
+    static func consumePending() -> RelayDeepLink? {
+        defer { pendingDeepLink = nil }
+        return pendingDeepLink
+    }
 }
 
 @MainActor
@@ -68,6 +84,8 @@ struct ContentView: View {
     @Environment(LocalizationController.self) private var localizationController
     @Environment(PremiumAccessManager.self) private var premiumAccessManager
     @Query private var items: [Item]
+    @Query private var bags: [Bag]
+    @Query private var customCategories: [CustomCategory]
     @Query(sort: \NotificationSettings.createdAt, order: .forward)
     private var notificationSettingsList: [NotificationSettings]
     @Query(sort: \Family.createdAt, order: .reverse) private var families: [Family]
@@ -105,6 +123,21 @@ struct ContentView: View {
         return "\(fingerprint)#\(snapshotAutoUploadTrigger)"
     }
 
+    /// 薄いリレー向け最小化 snapshot v2 自動プッシュ用タスクID（既存 Drive/Worker 経路とは独立）。
+    private var relaySnapshotAutoPushTaskID: String {
+        let family = currentFamily
+        let scopedItems = InventoryStore.scopedItems(items, family: family)
+        let scopedBags = InventoryStore.scopedBags(bags, family: family)
+        let scopedCategories = InventoryStore.scopedCustomCategories(customCategories, family: family)
+        let fingerprint = RelaySnapshotBuilder.computeFingerprint(
+            items: scopedItems,
+            bags: scopedBags,
+            categories: scopedCategories,
+            familyName: family?.name
+        )
+        return "\(fingerprint)#\(snapshotAutoUploadTrigger)#\(RelayPermissionStore.shared.consentEnabled)#\(RelayPermissionStore.shared.killSwitchEnabled)"
+    }
+
     var body: some View {
         let refreshToken = localizationController.uiRefreshToken
 
@@ -139,12 +172,21 @@ struct ContentView: View {
                 )
             }
 
+            if let pendingDeepLink = RelayDeepLinkRelay.consumePending() {
+                handleRelayDeepLink(pendingDeepLink)
+            }
+
             if ScreenshotMode.isActive {
                 presentScreenshotTarget()
                 return
             }
 
+            _ = TrashRetentionService.purgeExpiredTrash(in: modelContext, family: currentFamily)
             await refreshCloudKitSharedFamilies()
+            await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                modelContext: modelContext,
+                family: currentFamily
+            )
 
             presentPendingFirstLaunchFlowIfNeeded()
         }
@@ -177,15 +219,35 @@ struct ContentView: View {
             _ = await SnapshotAutoUploader.uploadIfNeeded(
                 items: scoped.items, familyName: scoped.family?.name)
         }
+        .task(id: relaySnapshotAutoPushTaskID) {
+            guard !ScreenshotMode.isActive else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            let family = currentFamily
+            let scopedItems = InventoryStore.scopedItems(items, family: family)
+            let scopedBags = InventoryStore.scopedBags(bags, family: family)
+            let scopedCategories = InventoryStore.scopedCustomCategories(customCategories, family: family)
+            _ = await RelaySnapshotPusher.shared.pushIfNeeded(
+                items: scopedItems,
+                bags: scopedBags,
+                categories: scopedCategories,
+                familyName: family?.name
+            )
+        }
         .onChange(of: scenePhase) { _, newValue in
             guard newValue == .active, !ScreenshotMode.isActive else { return }
             snapshotAutoUploadTrigger += 1
             LocalDataRepairService(modelContext: modelContext).repairInvalidAndDuplicateRecordsIfNeeded()
+            _ = TrashRetentionService.purgeExpiredTrash(in: modelContext, family: currentFamily)
             premiumAccessManager.refreshUsageState()
             requestRescheduleForCurrentData()
             Task {
                 await premiumAccessManager.refresh()
                 await refreshCloudKitSharedFamilies()
+                await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                    modelContext: modelContext,
+                    family: currentFamily
+                )
             }
             presentPendingFirstLaunchFlowIfNeeded()
         }
@@ -195,6 +257,11 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .didTapNotification)) { notification in
             _ = NotificationTapRelay.consumePending()
             handleNotificationTap(notification)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .didReceiveRelayDeepLink)) { _ in
+            if let deepLink = RelayDeepLinkRelay.consumePending() {
+                handleRelayDeepLink(deepLink)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .didAcceptCloudKitShare)) { _ in
             Task {
@@ -303,6 +370,35 @@ struct ContentView: View {
             ExportJSONView()
         case .aiLink:
             AILinkSettingsView()
+        case .relayHub:
+            NavigationStack {
+                RelayHubView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("閉じる") { router.dismissSheet() }
+                        }
+                    }
+            }
+        case .relayApproval(let commandId):
+            RelayApprovalSheet()
+                .onAppear {
+                    if let commandId, !commandId.isEmpty {
+                        RelayApprovalCoordinator.shared.openApprovalSheet(forCommandId: commandId)
+                    }
+                }
+        case .relaySetup(let relayURL, let token, let tokenId):
+            NavigationStack {
+                RelaySetupWizardView(
+                    initialRelayURL: relayURL,
+                    initialPairingToken: token,
+                    initialTokenId: tokenId
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("閉じる") { router.dismissSheet() }
+                    }
+                }
+            }
         case .qrScanner:
             QRScannerView { _ in }
         }
@@ -314,6 +410,21 @@ struct ContentView: View {
         
         // シートが開いている場合は閉じる
         router.dismissSheet()
+
+        // リレー承認通知（APNs / ローカル通知）の場合 → 承認シートを起動
+        if let commandId = (userInfo["commandId"] as? String)
+            ?? (userInfo["relayCommandId"] as? String)
+            ?? (userInfo["deepLink"] as? String).flatMap({ URL(string: $0) }).flatMap({ url -> String? in
+                if case .approve(let id) = RelayDeepLink.parse(url) { return id ?? "" }
+                return nil
+            }) {
+            let resolvedId = commandId.isEmpty ? nil : commandId
+            RelayApprovalCoordinator.shared.openApprovalSheet(forCommandId: resolvedId)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                router.present(.relayApproval(commandId: resolvedId))
+            }
+            return
+        }
         
         // 単一アイテムの場合 → アイテム詳細へ遷移
         if let itemId = extractItemId(from: userInfo["itemId"]) {
@@ -329,6 +440,21 @@ struct ContentView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 router.popToRoot()
                 // ルートに戻るだけでOK（DashboardViewのselectedBagIdはデフォルトでnil=すべて）
+            }
+        }
+    }
+
+    private func handleRelayDeepLink(_ deepLink: RelayDeepLink) {
+        router.dismissSheet()
+        switch deepLink {
+        case .pair(let relayURL, let token, let tokenId):
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                router.present(.relaySetup(relayURL: relayURL, token: token, tokenId: tokenId))
+            }
+        case .approve(let commandId):
+            RelayApprovalCoordinator.shared.openApprovalSheet(forCommandId: commandId)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                router.present(.relayApproval(commandId: commandId))
             }
         }
     }

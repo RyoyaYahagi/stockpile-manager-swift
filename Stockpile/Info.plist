@@ -6,6 +6,8 @@
 	<string>RakuStock</string>
 	<key>NSCameraUsageDescription</key>
 	<string>バーコードの読み取りと賞味期限ラベルの文字認識にカメラを使用します。</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>AI連携からの変更リクエストを承認するためにFace IDを使用します。</string>
 	<key>BackendBaseURL</key>
 	<string>https://stockpile-product-search-api.yhgry.workers.dev</string>
 	<key>CKSharingSupported</key>
@@ -28,6 +30,16 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>com.googleusercontent.apps.0pvig6qeta0s9atne9h63sosrgd40ls4-348641334136</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>stockpile.relay</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>stockpile</string>
 			</array>
 		</dict>
 	</array>

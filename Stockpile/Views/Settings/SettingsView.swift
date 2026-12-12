@@ -184,6 +184,19 @@ struct SettingsView: View {
                     )
                 }
                 .buttonStyle(.plain)
+
+                SettingsDivider()
+
+                Button {
+                    router.present(.relayHub)
+                } label: {
+                    SettingsRowLabel(
+                        symbol: "checkmark.shield.fill",
+                        tint: AppTheme.accent,
+                        title: "AIリレー連携・承認"
+                    )
+                }
+                .buttonStyle(.plain)
             }
         }
     }

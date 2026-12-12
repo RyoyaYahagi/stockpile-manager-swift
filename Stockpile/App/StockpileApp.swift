@@ -30,6 +30,7 @@ final class ModelContainerStartup {
                 User.self,
                 Bag.self,
                 Item.self,
+                CustomCategory.self,
                 CloudKitDeletionMarker.self,
                 NotificationSettings.self,
                 configurations: configuration
@@ -54,12 +55,27 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
 
     func application(
         _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let tokenHex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        Task { @MainActor in
+            RelayConfigurationStore.shared.saveAPNsDeviceToken(tokenHex)
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         Task { @MainActor in
-            let result = await CloudKitSyncRuntime.shared.handleRemoteNotification(userInfo)
-            completionHandler(result)
+            let cloudKitResult = await CloudKitSyncRuntime.shared.handleRemoteNotification(userInfo)
+            let relayHandled = await CloudKitSyncRuntime.shared.handleRelayRemoteNotification(userInfo)
+            if relayHandled || cloudKitResult == .newData {
+                completionHandler(.newData)
+            } else {
+                completionHandler(cloudKitResult)
+            }
         }
     }
     
@@ -152,7 +168,12 @@ struct StockpileApp: App {
             }
             }
             .onOpenURL { url in
-                _ = GIDSignIn.sharedInstance.handle(url)
+                if GIDSignIn.sharedInstance.handle(url) {
+                    return
+                }
+                if let deepLink = RelayDeepLink.parse(url) {
+                    RelayDeepLinkRelay.storeAndPost(deepLink)
+                }
             }
         }
     }
@@ -264,5 +285,28 @@ final class CloudKitSyncRuntime {
         } while shouldSyncAgain
 
         return didSync ? .newData : .failed
+    }
+
+    /// リレー由来のリモート通知（サイレント通知を含む）を受け取った際に承認キューを取り込む。
+    /// 適用者は常にアプリ本体とし、同意有効かつペアリング済みの場合のみ通信する。
+    func handleRelayRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> Bool {
+        guard let container else { return false }
+        let isRelayPayload =
+            userInfo["commandId"] != nil
+            || userInfo["relayCommandId"] != nil
+            || (userInfo["source"] as? String) == "mcp-thin-relay"
+        guard isRelayPayload else { return false }
+        guard RelayPermissionStore.shared.consentEnabled,
+              RelayConfigurationStore.shared.isPaired else {
+            return false
+        }
+        let context = container.mainContext
+        let families = (try? context.fetch(FetchDescriptor<Family>())) ?? []
+        let currentFamily = CurrentFamilyResolver.currentFamily(from: families)
+        await RelayApprovalCoordinator.shared.refreshPendingCommands(
+            modelContext: context,
+            family: currentFamily
+        )
+        return true
     }
 }

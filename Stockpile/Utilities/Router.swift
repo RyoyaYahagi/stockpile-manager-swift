@@ -104,6 +104,9 @@ final class Router {
         case importJSON
         case exportJSON
         case aiLink
+        case relayHub
+        case relayApproval(commandId: String? = nil)
+        case relaySetup(relayURL: URL? = nil, token: String? = nil, tokenId: String? = nil)
         case qrScanner
 
         var id: String {
@@ -119,6 +122,9 @@ final class Router {
             case .importJSON: return "importJSON"
             case .exportJSON: return "exportJSON"
             case .aiLink: return "aiLink"
+            case .relayHub: return "relayHub"
+            case .relayApproval(let commandId): return "relayApproval-\(commandId ?? "all")"
+            case .relaySetup(_, _, let tokenId): return "relaySetup-\(tokenId ?? "default")"
             case .qrScanner: return "qrScanner"
             }
         }
