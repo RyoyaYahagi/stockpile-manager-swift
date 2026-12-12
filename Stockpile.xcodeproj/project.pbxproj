@@ -941,6 +941,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 202607181814;
 				DEVELOPMENT_TEAM = 2L6CD9CNHL;
+				"ENABLE_DEBUG_DYLIB[sdk=iphonesimulator*]" = "$(CODE_SIGNING_ALLOWED)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Stockpile/Info.plist;
@@ -956,9 +957,24 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.1.2;
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(SIMULATOR_ENTITLEMENTS_LDFLAGS_$(CODE_SIGNING_ALLOWED))",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = "com.stockpile-manager.app";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				SIMULATOR_ENTITLEMENTS_LDFLAGS_NO = (
+					"-Xlinker",
+					"-sectcreate",
+					"-Xlinker",
+					__TEXT,
+					"-Xlinker",
+					__entitlements,
+					"-Xlinker",
+					"$(SRCROOT)/$(CODE_SIGN_ENTITLEMENTS)",
+				);
+				SIMULATOR_ENTITLEMENTS_LDFLAGS_YES = "";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = 1;
