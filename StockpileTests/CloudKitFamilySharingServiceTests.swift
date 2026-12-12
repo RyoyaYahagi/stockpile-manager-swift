@@ -1974,7 +1974,7 @@ private struct TestHarness {
     let context: ModelContext
 
     init() throws {
-        let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
         container = try ModelContainer(
             for: Family.self,
             User.self,

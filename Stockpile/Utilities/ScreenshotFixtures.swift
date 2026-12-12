@@ -9,7 +9,7 @@ import SwiftData
 @MainActor
 enum ScreenshotFixtures {
     static func makeContainer() -> ModelContainer {
-        let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
         let container = try! ModelContainer(
             for: Family.self,
             User.self,
