@@ -109,10 +109,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
+        let isRelayNotification = RelayNotificationPayload.isRelayNotification(userInfo)
         Task { @MainActor in
             // CloudKit 同期の遅延で承認キュー取得がブロックされないよう並列実行する
-            async let cloudKitResult = CloudKitSyncRuntime.shared.handleRemoteNotification(userInfo)
-            async let relayHandled = CloudKitSyncRuntime.shared.handleRelayRemoteNotification(userInfo)
+            async let cloudKitResult = CloudKitSyncRuntime.shared.handleRemoteNotification()
+            async let relayHandled = isRelayNotification
+                ? CloudKitSyncRuntime.shared.handleRelayRemoteNotification()
+                : false
             let (ckResult, isRelayHandled) = await (cloudKitResult, relayHandled)
             if isRelayHandled || ckResult == .newData {
                 completionHandler(.newData)
@@ -301,7 +304,7 @@ final class CloudKitSyncRuntime {
         self.container = container
     }
 
-    func handleRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+    func handleRemoteNotification(_ userInfo: [AnyHashable: Any] = [:]) async -> UIBackgroundFetchResult {
         guard container != nil else { return .noData }
         if isSyncing {
             shouldSyncAgain = true
@@ -341,8 +344,12 @@ final class CloudKitSyncRuntime {
     }
 
     func handleRelayRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> Bool {
-        guard let container else { return false }
         guard RelayNotificationPayload.isRelayNotification(userInfo) else { return false }
+        return await handleRelayRemoteNotification()
+    }
+
+    func handleRelayRemoteNotification() async -> Bool {
+        guard let container else { return false }
         guard RelayPermissionStore.shared.consentEnabled,
               RelayConfigurationStore.shared.isPaired else {
             return false
