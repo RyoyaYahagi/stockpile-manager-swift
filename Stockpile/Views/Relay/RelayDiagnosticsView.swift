@@ -26,7 +26,15 @@ struct RelayDiagnosticsView: View {
     }
 
     private var scopedItems: [Item] {
-        SnapshotLinkScope.resolved(items: items, families: families).items
+        InventoryStore.scopedItems(items, family: currentFamily)
+    }
+
+    private var scopedBags: [Bag] {
+        InventoryStore.scopedBags(bags, family: currentFamily)
+    }
+
+    private var scopedCategories: [CustomCategory] {
+        InventoryStore.scopedCustomCategories(categories, family: currentFamily)
     }
 
     private var canRunDiagnostics: Bool {
@@ -85,10 +93,10 @@ struct RelayDiagnosticsView: View {
                     .background(AppTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("リレー接続ステータス")
+                    Text("AI連携（MCP）接続ステータス")
                         .font(.headline)
                         .foregroundStyle(AppTheme.ink)
-                    Text(configStore.validatedRelayBaseURL?.absoluteString ?? "リレー URL 未設定")
+                    Text(configStore.validatedRelayBaseURL?.absoluteString ?? "連携サーバー URL 未設定")
                         .font(.caption.monospaced())
                         .foregroundStyle(AppTheme.inkSecondary)
                         .lineLimit(1)
@@ -177,7 +185,7 @@ struct RelayDiagnosticsView: View {
             Label("診断結果", systemImage: "info.circle")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AppTheme.ink)
-            Text("「接続診断を実行」をタップすると、リレー疎通・同意状態・スナップショット鮮度・承認待ち件数・通知プロバイダの状態を確認できます。")
+            Text("「接続診断を実行」をタップすると、サーバー疎通・同意状態・スナップショット鮮度・承認待ち件数・通知プロバイダの状態を確認できます。")
                 .font(.footnote)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -203,7 +211,7 @@ struct RelayDiagnosticsView: View {
             Divider()
 
             diagnosticRow(
-                label: "リレー疎通",
+                label: "サーバー疎通",
                 value: result.ok ? "OK" : "NG",
                 valueColor: result.ok ? AppTheme.accent : .red
             )
@@ -213,7 +221,7 @@ struct RelayDiagnosticsView: View {
             )
             if let checkedAt = result.checkedAt {
                 diagnosticRow(
-                    label: "リレー診断時刻",
+                    label: "サーバー診断時刻",
                     value: checkedAt,
                     monospaced: true
                 )
@@ -279,7 +287,7 @@ struct RelayDiagnosticsView: View {
 
     private func runDiagnostics() async {
         guard let baseURL = configStore.validatedRelayBaseURL else {
-            feedbackBanner = .error("有効なリレー URL が設定されていません。")
+            feedbackBanner = .error("有効な連携サーバー URL が設定されていません。")
             return
         }
 
@@ -295,9 +303,9 @@ struct RelayDiagnosticsView: View {
             diagnostics = response
             configStore.lastDiagnosticsAt = Date()
             if response.ok {
-                feedbackBanner = .success("リレーとの接続診断が完了しました。")
+                feedbackBanner = .success("連携サーバーとの接続診断が完了しました。")
             } else {
-                feedbackBanner = .warning("リレーから異常ステータスが返されました。詳細を確認してください。")
+                feedbackBanner = .warning("連携サーバーから異常ステータスが返されました。詳細を確認してください。")
             }
         } catch let error as RelayAPIError {
             feedbackBanner = .error(error.localizedDescription)
@@ -313,8 +321,8 @@ struct RelayDiagnosticsView: View {
 
         let result = await RelaySnapshotPusher.shared.pushIfNeeded(
             items: scopedItems,
-            bags: bags,
-            categories: categories,
+            bags: scopedBags,
+            categories: scopedCategories,
             familyName: currentFamily?.name,
             force: true
         )

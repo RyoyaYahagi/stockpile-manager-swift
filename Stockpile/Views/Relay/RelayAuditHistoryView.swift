@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// リレー連携の操作・承認・設定変更の監査履歴画面
+/// AI連携（MCP）の操作・承認・設定変更の監査履歴画面
 struct RelayAuditHistoryView: View {
     @State private var auditStore = RelayAuditLogStore.shared
     @State private var selectedFilter: AuditFilter = .all

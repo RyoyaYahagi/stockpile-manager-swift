@@ -39,7 +39,7 @@ struct RelayConsentSheet: View {
             }
             .appScreenBackground()
             .tint(AppTheme.accent)
-            .navigationTitle("リレー連携の明示的同意")
+            .navigationTitle("AI連携（MCP）の明示的同意")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -62,7 +62,7 @@ struct RelayConsentSheet: View {
                     .background(AppTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("外部リレー連携を有効にしますか？")
+                    Text("AI連携（MCP）を有効にしますか？")
                         .font(.headline)
                         .foregroundStyle(AppTheme.ink)
                     Text("既定ではオフです。内容をご確認のうえ同意してください。")
@@ -83,7 +83,7 @@ struct RelayConsentSheet: View {
                 .foregroundStyle(AppTheme.ink)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("送信先リレー URL")
+                Text("送信先連携サーバー URL")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(AppTheme.inkSecondary)
                 Text(relayURLString.isEmpty ? "未設定" : relayURLString)
@@ -135,7 +135,7 @@ struct RelayConsentSheet: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.orange)
 
-            Text("現在選択中の家族は共有状態です。連携を有効にすると、共有中の家族の備蓄データも設定したリレー先へ送信されます。信頼できる自分専用のリレーのみを設定してください。")
+            Text("現在選択中の家族は共有状態です。連携を有効にすると、共有中の家族の備蓄データも設定した連携サーバーへ送信されます。信頼できる自分専用の連携サーバーのみを設定してください。")
                 .font(.footnote)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -155,7 +155,7 @@ struct RelayConsentSheet: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AppTheme.ink)
 
-            Text("設定画面からいつでも同意を撤回し、リレー上に保存されているスナップショットおよび保留コマンドを即時削除できます。また、キルスイッチで外部連携を即座に全停止することも可能です。")
+            Text("設定画面からいつでも同意を撤回し、連携サーバー上に保存されているデータおよび保留コマンドを即時削除できます。また、キルスイッチで外部連携を即座に全停止することも可能です。")
                 .font(.footnote)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)

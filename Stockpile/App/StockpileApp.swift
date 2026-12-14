@@ -4,6 +4,47 @@ import UIKit
 import UserNotifications
 import GoogleSignIn
 
+extension Notification.Name {
+    static let didReceiveRelayForegroundNotification = Notification.Name("didReceiveRelayForegroundNotification")
+}
+
+/// 通知ペイロードが AI 連携の承認通知かを統一判定する（フォアグラウンド・タップ・サイレント通知の経路差を吸収するため）
+enum RelayNotificationPayload {
+    static func extractCommandId(from userInfo: [AnyHashable: Any]) -> String? {
+        if let raw = userInfo["commandId"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let raw = userInfo["relayCommandId"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let rawDeepLink = userInfo["deepLink"] as? String,
+           let url = URL(string: rawDeepLink),
+           case .approve(let commandId) = RelayDeepLink.parse(url),
+           let commandId {
+            let trimmed = commandId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
+    static func isRelayNotification(_ userInfo: [AnyHashable: Any]) -> Bool {
+        if extractCommandId(from: userInfo) != nil {
+            return true
+        }
+        if (userInfo["source"] as? String) == "mcp-thin-relay" {
+            return true
+        }
+        if let rawDeepLink = userInfo["deepLink"] as? String,
+           let url = URL(string: rawDeepLink),
+           case .approve = RelayDeepLink.parse(url) {
+            return true
+        }
+        return false
+    }
+}
+
 @MainActor
 @Observable
 final class ModelContainerStartup {
@@ -69,12 +110,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         Task { @MainActor in
-            let cloudKitResult = await CloudKitSyncRuntime.shared.handleRemoteNotification(userInfo)
-            let relayHandled = await CloudKitSyncRuntime.shared.handleRelayRemoteNotification(userInfo)
-            if relayHandled || cloudKitResult == .newData {
+            // CloudKit 同期の遅延で承認キュー取得がブロックされないよう並列実行する
+            async let cloudKitResult = CloudKitSyncRuntime.shared.handleRemoteNotification(userInfo)
+            async let relayHandled = CloudKitSyncRuntime.shared.handleRelayRemoteNotification(userInfo)
+            let (ckResult, isRelayHandled) = await (cloudKitResult, relayHandled)
+            if isRelayHandled || ckResult == .newData {
                 completionHandler(.newData)
             } else {
-                completionHandler(cloudKitResult)
+                completionHandler(ckResult)
             }
         }
     }
@@ -94,7 +137,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        [.banner, .badge, .sound]
+        let userInfo = notification.request.content.userInfo
+        if RelayNotificationPayload.isRelayNotification(userInfo) {
+            await MainActor.run {
+                NotificationCenter.default.post(
+                    name: .didReceiveRelayForegroundNotification,
+                    object: nil,
+                    userInfo: userInfo
+                )
+            }
+        }
+        return [.banner, .badge, .sound]
     }
 
     func application(
@@ -287,15 +340,9 @@ final class CloudKitSyncRuntime {
         return didSync ? .newData : .failed
     }
 
-    /// リレー由来のリモート通知（サイレント通知を含む）を受け取った際に承認キューを取り込む。
-    /// 適用者は常にアプリ本体とし、同意有効かつペアリング済みの場合のみ通信する。
     func handleRelayRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> Bool {
         guard let container else { return false }
-        let isRelayPayload =
-            userInfo["commandId"] != nil
-            || userInfo["relayCommandId"] != nil
-            || (userInfo["source"] as? String) == "mcp-thin-relay"
-        guard isRelayPayload else { return false }
+        guard RelayNotificationPayload.isRelayNotification(userInfo) else { return false }
         guard RelayPermissionStore.shared.consentEnabled,
               RelayConfigurationStore.shared.isPaired else {
             return false
@@ -305,7 +352,8 @@ final class CloudKitSyncRuntime {
         let currentFamily = CurrentFamilyResolver.currentFamily(from: families)
         await RelayApprovalCoordinator.shared.refreshPendingCommands(
             modelContext: context,
-            family: currentFamily
+            family: currentFamily,
+            trigger: .remoteNotification
         )
         return true
     }

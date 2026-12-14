@@ -110,6 +110,7 @@
 		F53B5CC3A49627D23956F487 /* RelayPermissionAndConsentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEF557689AE0D4EF54C7BBD8 /* RelayPermissionAndConsentTests.swift */; };
 		37CBD1B868E38F31EAC2C9C1 /* RelayCommandApplierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86E5F90D4F7EF4F7ED98E1E2 /* RelayCommandApplierTests.swift */; };
 		6A5615C8BD71EA9C2E3D04D6 /* RelaySnapshotAndDeepLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87DA39D5887FF781332AEAA5 /* RelaySnapshotAndDeepLinkTests.swift */; };
+		9F2C4A81B7E04D33A18C6E51 /* RelayForegroundApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F2C4A81B7E04D33A18C6E52 /* RelayForegroundApprovalTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -234,6 +235,7 @@
 		AEF557689AE0D4EF54C7BBD8 /* RelayPermissionAndConsentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayPermissionAndConsentTests.swift; sourceTree = "<group>"; };
 		86E5F90D4F7EF4F7ED98E1E2 /* RelayCommandApplierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayCommandApplierTests.swift; sourceTree = "<group>"; };
 		87DA39D5887FF781332AEAA5 /* RelaySnapshotAndDeepLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelaySnapshotAndDeepLinkTests.swift; sourceTree = "<group>"; };
+		9F2C4A81B7E04D33A18C6E52 /* RelayForegroundApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayForegroundApprovalTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -510,6 +512,7 @@
 				AEF557689AE0D4EF54C7BBD8 /* RelayPermissionAndConsentTests.swift */,
 				86E5F90D4F7EF4F7ED98E1E2 /* RelayCommandApplierTests.swift */,
 				87DA39D5887FF781332AEAA5 /* RelaySnapshotAndDeepLinkTests.swift */,
+				9F2C4A81B7E04D33A18C6E52 /* RelayForegroundApprovalTests.swift */,
 			);
 			path = StockpileTests;
 			sourceTree = "<group>";
@@ -766,6 +769,7 @@
 				F53B5CC3A49627D23956F487 /* RelayPermissionAndConsentTests.swift in Sources */,
 				37CBD1B868E38F31EAC2C9C1 /* RelayCommandApplierTests.swift in Sources */,
 				6A5615C8BD71EA9C2E3D04D6 /* RelaySnapshotAndDeepLinkTests.swift in Sources */,
+				9F2C4A81B7E04D33A18C6E51 /* RelayForegroundApprovalTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

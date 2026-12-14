@@ -168,18 +168,18 @@ enum RelayAPIError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "リレー接続が設定されていません。"
+            return "AI連携（MCP）の接続が設定されていません。"
         case .invalidURL:
-            return "リレー URL の形式が正しくありません。"
+            return "連携サーバーの URL 形式が正しくありません。"
         case .unauthorized:
-            return "リレーの認証に失敗しました。トークンを確認してください。"
+            return "連携サーバーの認証に失敗しました。トークンを確認してください。"
         case .httpError(let statusCode, let code, let message):
             if let code, !code.isEmpty {
-                return "リレーエラー (\(statusCode) / \(code)): \(message)"
+                return "連携サーバーエラー (\(statusCode) / \(code)): \(message)"
             }
-            return "リレーエラー (\(statusCode)): \(message)"
+            return "連携サーバーエラー (\(statusCode)): \(message)"
         case .decodingFailed:
-            return "リレーからの応答の解析に失敗しました。"
+            return "連携サーバーからの応答の解析に失敗しました。"
         case .network(let detail):
             return "通信エラーが発生しました: \(detail)"
         }
@@ -210,7 +210,8 @@ protocol RelayAPIClientProtocol: Sendable {
 
 final class RelayAPIClient: RelayAPIClientProtocol, @unchecked Sendable {
     static let shared = RelayAPIClient()
-    static let defaultTimeoutInterval: TimeInterval = 15
+    static let defaultTimeoutInterval: TimeInterval = 10
+    static let pendingFetchTimeoutInterval: TimeInterval = 8
 
     private let session: URLSession
     private let timeoutInterval: TimeInterval
@@ -225,7 +226,7 @@ final class RelayAPIClient: RelayAPIClientProtocol, @unchecked Sendable {
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = timeoutInterval
-            config.timeoutIntervalForResource = timeoutInterval
+            config.timeoutIntervalForResource = max(timeoutInterval, 15)
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             self.session = URLSession(configuration: config)
         }
@@ -353,7 +354,8 @@ final class RelayAPIClient: RelayAPIClientProtocol, @unchecked Sendable {
             path: "/v1/apps/stockpile/commands/pending",
             method: "GET",
             authToken: authToken,
-            body: nil
+            body: nil,
+            timeoutInterval: Self.pendingFetchTimeoutInterval
         )
         let data = try await perform(request)
         do {
@@ -413,13 +415,17 @@ final class RelayAPIClient: RelayAPIClientProtocol, @unchecked Sendable {
         path: String,
         method: String,
         authToken: String?,
-        body: Data?
+        body: Data?,
+        timeoutInterval overrideTimeout: TimeInterval? = nil
     ) throws -> URLRequest {
         guard let endpointURL = resolveEndpointURL(baseURL: baseURL, path: path) else {
             throw RelayAPIError.invalidURL
         }
 
-        var request = URLRequest(url: endpointURL, timeoutInterval: timeoutInterval)
+        var request = URLRequest(
+            url: endpointURL,
+            timeoutInterval: overrideTimeout ?? timeoutInterval
+        )
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")

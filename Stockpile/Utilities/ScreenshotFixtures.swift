@@ -15,6 +15,7 @@ enum ScreenshotFixtures {
             User.self,
             Bag.self,
             Item.self,
+            CustomCategory.self,
             CloudKitDeletionMarker.self,
             NotificationSettings.self,
             configurations: configuration

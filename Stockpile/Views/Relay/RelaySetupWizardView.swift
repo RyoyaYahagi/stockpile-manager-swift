@@ -48,7 +48,7 @@ struct RelaySetupWizardView: View {
     }
 
     private var scopedItems: [Item] {
-        SnapshotLinkScope.resolved(items: items, families: families).items
+        InventoryStore.scopedItems(items, family: currentFamily)
     }
 
     private var isSharedFamily: Bool {
@@ -96,7 +96,7 @@ struct RelaySetupWizardView: View {
         }
         .appScreenBackground()
         .tint(AppTheme.accent)
-        .navigationTitle("リレー連携セットアップ")
+        .navigationTitle("AI連携セットアップ")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showConsentSheet) {
             RelayConsentSheet(
@@ -123,7 +123,7 @@ struct RelaySetupWizardView: View {
                     .background(AppTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("3ステップでリレーとペアリング")
+                    Text("3ステップで連携サーバーとペアリング")
                         .font(.headline)
                         .foregroundStyle(AppTheme.ink)
                     Text("URL・トークン入力 → 明示的同意 → 通知経路の設定")
@@ -208,7 +208,7 @@ struct RelaySetupWizardView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("リレー URL（http / https）")
+                Text("連携サーバー URL（http / https）")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(AppTheme.inkSecondary)
 
@@ -232,7 +232,7 @@ struct RelaySetupWizardView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(AppTheme.inkSecondary)
 
-                SecureField("リレー発行のワンタイムトークン", text: $pairingToken)
+                SecureField("連携サーバー発行のワンタイムトークン", text: $pairingToken)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.footnote.monospaced())
@@ -388,7 +388,7 @@ struct RelaySetupWizardView: View {
 
     private var apnsGuideSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("個人開発・自前リレー運用では APNs デバイストークンをリレーサーバー側へ登録することでネイティブプッシュ通知を利用できます。")
+            Text("個人開発・自前サーバー運用では APNs デバイストークンを連携サーバー側へ登録することでネイティブプッシュ通知を利用できます。")
                 .font(.footnote)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -466,7 +466,7 @@ struct RelaySetupWizardView: View {
 
     private func redeemAndActivate() async {
         guard let baseURL = validatedURL else {
-            statusBanner = .error("有効なリレー URL を入力してください。")
+            statusBanner = .error("有効な連携サーバー URL を入力してください。")
             return
         }
         let trimmedPairingToken = pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)

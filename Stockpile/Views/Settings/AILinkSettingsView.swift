@@ -17,7 +17,9 @@ struct AILinkSettingsView: View {
   @State private var writeToken = SnapshotLinkKeychain.readWriteToken() ?? ""
   @State private var isSending = false
   @State private var showSendConfirmation = false
+  @State private var showCleanupConfirmation = false
   @State private var sendResult: SendResult?
+  @State private var cleanupCompletedMessage: String?
   @State private var promptCopied = false
 
   @Environment(GoogleDriveLinkManager.self) private var googleLink
@@ -60,27 +62,30 @@ struct AILinkSettingsView: View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 16) {
+          deprecationNoticeCard
+            .riseIn(index: 0)
+
           BackupHeaderCard(
             icon: "sparkles",
-            title: "Muse連携",
-            subtitle: "備蓄データをMuseに読み取り専用で渡します（上級者向け）"
+            title: "旧Muse連携（非推奨）",
+            subtitle: "備蓄データを読み取り専用で渡す旧方式です"
           )
-          .riseIn(index: 0)
+          .riseIn(index: 1)
 
           if let sendResult {
             resultView(sendResult)
-              .riseIn(index: 1)
+              .riseIn(index: 2)
           }
 
           settingsCard
-            .riseIn(index: 2)
+            .riseIn(index: 3)
 
           if isSharedFamily {
             BackupWarningCard(
               title: L10n.string("家族共有中のデータが含まれます"),
               message: L10n.string("この連携を有効にすると、共有中の家族の備蓄データが、あなたが設定した送信先に送られます。送信はこの端末からのみ行われます。")
             )
-            .riseIn(index: 3)
+            .riseIn(index: 4)
           }
 
           BackupWarningCard(
@@ -88,13 +93,16 @@ struct AILinkSettingsView: View {
             message: L10n.string(
               "スナップショットは平文のJSONです。アイテム名、JAN、期限、収納場所メモが含まれます。送信先は自分で管理する場所だけを設定してください。")
           )
-          .riseIn(index: 4)
+          .riseIn(index: 5)
 
           sendCard
-            .riseIn(index: 5)
+            .riseIn(index: 6)
 
           promptCard
-            .riseIn(index: 6)
+            .riseIn(index: 7)
+
+          cleanupCard
+            .riseIn(index: 8)
         }
         .padding(.horizontal, 20)
         .padding(.top, 12)
@@ -102,7 +110,7 @@ struct AILinkSettingsView: View {
       }
       .appScreenBackground()
       .tint(AppTheme.accent)
-      .navigationTitle(L10n.string("Muse連携"))
+      .navigationTitle(L10n.string("旧Muse連携（非推奨）"))
       .navigationBarTitleDisplayMode(.inline)
       .localizedRefresh()
       .toolbar {
@@ -122,6 +130,14 @@ struct AILinkSettingsView: View {
             destination == .googleDrive
               ? "Google Drive（Stockpile/snapshot.json）" : endpointString,
             String(scopedItems.count)))
+      }
+      .alert("旧設定とトークンをすべて削除しますか？", isPresented: $showCleanupConfirmation) {
+        Button("キャンセル", role: .cancel) {}
+        Button("削除する", role: .destructive) {
+          cleanupLegacySettings()
+        }
+      } message: {
+        Text("旧Muse連携のスイッチをオフにし、送信先URL・Keychainの書き込みトークンを削除してGoogle Drive連携を解除します。")
       }
       .onChange(of: isEnabled) { _, newValue in
         SnapshotLinkSettings.isEnabled = newValue
@@ -350,6 +366,88 @@ struct AILinkSettingsView: View {
     .padding(16)
     .frame(maxWidth: .infinity, alignment: .leading)
     .cardSurface(radius: 20)
+  }
+
+  private var deprecationNoticeCard: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Label("非推奨", systemImage: "exclamationmark.triangle.fill")
+        .font(.subheadline.weight(.bold))
+        .foregroundStyle(.orange)
+
+      Text("旧Muse連携は非推奨です。今後は設定画面の『AI連携（MCP）』をご利用ください。移行後は下のスイッチをオフにし、設定とトークンを削除できます。")
+        .font(.footnote)
+        .foregroundStyle(AppTheme.ink)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(16)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+    )
+  }
+
+  private var cleanupCard: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Label("旧設定のクリーンアップ", systemImage: "trash.fill")
+        .font(.headline)
+        .foregroundStyle(.red)
+
+      Text("移行が完了したら、旧設定・トークン・Google Drive連携をこの端末からまとめて削除できます。")
+        .font(.caption)
+        .foregroundStyle(AppTheme.inkSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+
+      if let cleanupCompletedMessage {
+        HStack(spacing: 8) {
+          Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(AppTheme.accent)
+          Text(cleanupCompletedMessage)
+            .font(.caption)
+            .foregroundStyle(AppTheme.ink)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      }
+
+      Button(role: .destructive) {
+        showCleanupConfirmation = true
+      } label: {
+        Label("旧設定とトークンをすべて削除", systemImage: "trash")
+          .font(.subheadline.weight(.semibold))
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 10)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(.red)
+    }
+    .padding(16)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(AppTheme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .stroke(Color.red.opacity(0.28), lineWidth: 1)
+    )
+  }
+
+  private func cleanupLegacySettings() {
+    isEnabled = false
+    autoUploadEnabled = false
+    endpointString = ""
+    writeToken = ""
+    SnapshotLinkSettings.isEnabled = false
+    SnapshotLinkSettings.autoUploadEnabled = false
+    SnapshotLinkSettings.endpointURLString = ""
+    // Keychain削除専用メソッドがないため空文字保存（内部でSecItemDeleteのみ実行）で確実に消去する
+    SnapshotLinkKeychain.saveWriteToken("")
+    if googleLink.isSignedIn {
+      googleLink.signOut()
+    }
+    let message = "旧設定とトークンをすべて削除しました。"
+    cleanupCompletedMessage = message
+    sendResult = .success(message)
   }
 
   @ViewBuilder
