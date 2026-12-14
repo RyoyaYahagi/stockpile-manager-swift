@@ -117,34 +117,33 @@ struct RelayForegroundApprovalTests {
 
         let (coordinator, context) = try makeFixture(apiClient: mockAPI)
 
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor in
-                await coordinator.refreshPendingCommands(
-                    modelContext: context,
-                    family: nil,
-                    now: now,
-                    trigger: .launch
-                )
-            }
-            group.addTask { @MainActor in
-                try? await Task.sleep(for: .milliseconds(10))
-                await coordinator.refreshPendingCommands(
-                    modelContext: context,
-                    family: nil,
-                    now: now,
-                    trigger: .foregroundPoll
-                )
-            }
-            group.addTask { @MainActor in
-                try? await Task.sleep(for: .milliseconds(20))
-                await coordinator.refreshPendingCommands(
-                    modelContext: context,
-                    family: nil,
-                    now: now,
-                    trigger: .manual
-                )
-            }
+        let t1 = Task { @MainActor in
+            await coordinator.refreshPendingCommands(
+                modelContext: context,
+                family: nil,
+                now: now,
+                trigger: .launch
+            )
         }
+        let t2 = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(10))
+            await coordinator.refreshPendingCommands(
+                modelContext: context,
+                family: nil,
+                now: now,
+                trigger: .foregroundPoll
+            )
+        }
+        let t3 = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(20))
+            await coordinator.refreshPendingCommands(
+                modelContext: context,
+                family: nil,
+                now: now,
+                trigger: .manual
+            )
+        }
+        _ = await (t1.value, t2.value, t3.value)
 
         #expect(mockAPI.maxConcurrentFetches == 1)
         #expect(mockAPI.fetchCount <= 2)
