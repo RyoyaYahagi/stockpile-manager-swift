@@ -598,7 +598,7 @@ struct RelayHubView: View {
             }
 
             Button {
-                router.present(.relayApproval(commandId: nil))
+                router.presentReplacingCurrent(.relayApproval(commandId: nil))
             } label: {
                 HStack {
                     Image(systemName: "checkmark.shield")

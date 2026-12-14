@@ -132,7 +132,9 @@ final class RelayApprovalCoordinator {
             if self.inFlightRefreshToken == runToken {
                 self.inFlightRefreshTask = nil
                 self.inFlightRefreshToken = nil
-                self.isLoading = false
+                if !self.isMutatingOrAuthenticating {
+                    self.isLoading = false
+                }
             }
         }
 
@@ -186,7 +188,7 @@ final class RelayApprovalCoordinator {
             lastErrorMessage = nil
             autoPresentRequest = nil
             autoPromptedCommandIds.removeAll()
-            if inFlightRefreshToken == runToken {
+            if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
                 isLoading = false
             }
             return
@@ -213,7 +215,7 @@ final class RelayApprovalCoordinator {
                 authToken: authToken
             )
         } catch {
-            if inFlightRefreshToken == runToken {
+            if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
                 isLoading = false
             }
             if Task.isCancelled || inFlightRefreshToken != runToken || Self.isCancellationError(error) {
@@ -229,7 +231,9 @@ final class RelayApprovalCoordinator {
 
         // 取得中に承認・却下・生体認証が走った場合、古いポーリング結果でゴースト復活させない
         guard stateEpoch == capturedEpoch, !isMutatingOrAuthenticating else {
-            isLoading = false
+            if !isMutatingOrAuthenticating {
+                isLoading = false
+            }
             return
         }
 
@@ -364,7 +368,7 @@ final class RelayApprovalCoordinator {
 
         guard !Task.isCancelled, inFlightRefreshToken == runToken,
               stateEpoch == capturedEpoch, !isMutatingOrAuthenticating else {
-            if inFlightRefreshToken == runToken {
+            if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
                 isLoading = false
             }
             return
@@ -381,7 +385,7 @@ final class RelayApprovalCoordinator {
         updateAutoPresentRequestIfNeeded(for: nextPending, preferredCommandId: trigger.commandId)
 
         // 後続の結果書き戻しやスナップショット送信でローディング表示が居残らないよう、一覧確定直後に解除する
-        if inFlightRefreshToken == runToken {
+        if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
             isLoading = false
         }
 

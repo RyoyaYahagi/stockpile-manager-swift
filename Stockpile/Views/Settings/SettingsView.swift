@@ -363,10 +363,12 @@ struct SettingsView: View {
 struct AdvancedSettingsView: View {
     @Environment(Router.self) private var router
     @Environment(GoogleDriveLinkManager.self) private var googleDriveLinkManager
+    @State private var legacyRefreshToken = 0
 
     /// 既存利用者のみ移行・削除できるようにし、新規ユーザーや撮影時には非表示にする
     private var shouldShowLegacyMuseLink: Bool {
-        !ScreenshotMode.isActive
+        let _ = legacyRefreshToken
+        return !ScreenshotMode.isActive
             && !googleDriveLinkManager.isRestoring
             && (SnapshotLinkSettings.isEnabled
                 || googleDriveLinkManager.isSignedIn
@@ -413,6 +415,9 @@ struct AdvancedSettingsView: View {
         .tint(AppTheme.accent)
         .navigationTitle("詳細・開発者向け")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: router.presentedSheet?.id) { _, _ in
+            legacyRefreshToken &+= 1
+        }
     }
 }
 
