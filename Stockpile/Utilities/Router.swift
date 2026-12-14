@@ -174,7 +174,6 @@ final class Router {
         guard let next = queuedSheetAfterDismiss else { return }
         queuedSheetAfterDismiss = nil
         Task { @MainActor in
-            await Task.yield()
             presentedSheet = next
         }
     }
