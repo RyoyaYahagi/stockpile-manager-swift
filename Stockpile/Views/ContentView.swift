@@ -215,13 +215,17 @@ struct ContentView: View {
 
             // CloudKit 同期完了を待たずに承認キュー取得を並列実行して起動直後の検知遅延を防ぐ
             let familyForLaunch = currentFamily
-            async let cloudKitRefresh: Void = refreshCloudKitSharedFamilies()
-            async let relayRefresh: Void = RelayApprovalCoordinator.shared.refreshPendingCommands(
-                modelContext: modelContext,
-                family: familyForLaunch,
-                trigger: .launch
-            )
-            _ = await (cloudKitRefresh, relayRefresh)
+            let cloudKitTask = Task { @MainActor in
+                await refreshCloudKitSharedFamilies()
+            }
+            let relayTask = Task { @MainActor in
+                await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                    modelContext: modelContext,
+                    family: familyForLaunch,
+                    trigger: .launch
+                )
+            }
+            _ = await (cloudKitTask.value, relayTask.value)
 
             presentPendingFirstLaunchFlowIfNeeded()
         }
