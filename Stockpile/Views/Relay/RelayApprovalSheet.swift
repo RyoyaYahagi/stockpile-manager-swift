@@ -1,8 +1,9 @@
 import SwiftData
 import SwiftUI
 
-/// AI からの承認待ちコマンドについて実差分を確認し、生体認証で単一／一括承認または却下するシート
 struct RelayApprovalSheet: View {
+    let initialCommandId: String?
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
 
@@ -14,7 +15,12 @@ struct RelayApprovalSheet: View {
     @State private var coordinator = RelayApprovalCoordinator.shared
     @State private var selectedCommandIds: Set<String> = []
     @State private var isExecuting = false
+    @State private var isSlowLoading = false
     @State private var executionSummary: ExecutionSummary?
+
+    init(initialCommandId: String? = nil) {
+        self.initialCommandId = initialCommandId
+    }
 
     private struct ExecutionSummary: Equatable {
         let appliedCount: Int
@@ -69,7 +75,9 @@ struct RelayApprovalSheet: View {
                             .padding(.top, 12)
                     }
 
-                    if let errorMessage = coordinator.lastErrorMessage, !errorMessage.isEmpty {
+                    if let errorMessage = coordinator.lastErrorMessage,
+                       !errorMessage.isEmpty,
+                       !coordinator.pendingItems.isEmpty {
                         errorBanner(errorMessage)
                             .padding(.horizontal, 16)
                             .padding(.top, 10)
@@ -105,6 +113,12 @@ struct RelayApprovalSheet: View {
                     bottomActionBar
                 }
             }
+            .onAppear {
+                coordinator.markApprovalSheetPresented(commandId: initialCommandId)
+            }
+            .onDisappear {
+                coordinator.markApprovalSheetDismissed()
+            }
             .task {
                 await refresh()
             }
@@ -126,9 +140,43 @@ struct RelayApprovalSheet: View {
                 Text("承認待ちの操作を確認しています…")
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.inkSecondary)
+
+                if isSlowLoading {
+                    Text("応答に時間がかかっています。通信状態を確認するか、再試行してください。")
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+
+                Button {
+                    Task {
+                        coordinator.cancelRefresh()
+                        isSlowLoading = false
+                        await refresh()
+                    }
+                } label: {
+                    Label("キャンセルして再試行", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+                .tint(AppTheme.accent)
+                .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
+            .task {
+                isSlowLoading = false
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                isSlowLoading = true
+            }
+        } else if let errorMessage = coordinator.lastErrorMessage,
+                  !errorMessage.isEmpty,
+                  coordinator.pendingItems.isEmpty {
+            errorStateView(message: errorMessage)
         } else if coordinator.pendingItems.isEmpty {
             emptyStateView
         } else {
@@ -160,6 +208,40 @@ struct RelayApprovalSheet: View {
                 }
             }
         }
+    }
+
+    private func errorStateView(message: String) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 46))
+                .foregroundStyle(.red)
+
+            Text("承認待ちの取得に失敗しました")
+                .font(.headline)
+                .foregroundStyle(AppTheme.ink)
+
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(AppTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+
+            Button {
+                Task {
+                    await refresh()
+                }
+            } label: {
+                Label("再試行", systemImage: "arrow.clockwise")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppTheme.accent)
+            .disabled(coordinator.isLoading || isExecuting)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
     }
 
     private var emptyStateView: some View {
@@ -535,13 +617,17 @@ struct RelayApprovalSheet: View {
     private func refresh() async {
         await coordinator.refreshPendingCommands(
             modelContext: modelContext,
-            family: currentFamily
+            family: currentFamily,
+            trigger: .manual
         )
-        if let activeId = coordinator.activeCommandId,
-           coordinator.pendingItems.contains(where: { $0.id == activeId }) {
+        let validIds = Set(coordinator.pendingItems.map(\.id))
+        let preservedSelection = selectedCommandIds.intersection(validIds)
+        if !preservedSelection.isEmpty {
+            selectedCommandIds = preservedSelection
+        } else if let activeId = coordinator.activeCommandId, validIds.contains(activeId) {
             selectedCommandIds = [activeId]
         } else {
-            selectedCommandIds = Set(coordinator.pendingItems.map(\.id))
+            selectedCommandIds = validIds
         }
     }
 

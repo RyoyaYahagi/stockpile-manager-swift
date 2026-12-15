@@ -14,6 +14,10 @@ struct SettingsView: View {
     @AppStorage("app.tutorial.replayRequestToken")
     private var tutorialReplayRequestToken = 0
 
+    @State private var relayConfigStore = RelayConfigurationStore.shared
+    @State private var relayPermissionStore = RelayPermissionStore.shared
+    @State private var relayCoordinator = RelayApprovalCoordinator.shared
+
     private var currentFamily: Family? {
         CurrentFamilyResolver.currentFamily(from: families)
     }
@@ -24,6 +28,20 @@ struct SettingsView: View {
 
     private var selectedAppLanguage: AppLanguage {
         localizationController.selectedLanguage
+    }
+
+    private var relayPendingCount: Int {
+        relayCoordinator.pendingItems.count
+    }
+
+    private var relayStatusText: String {
+        if relayPermissionStore.killSwitchEnabled {
+            return "停止中"
+        }
+        if relayConfigStore.isPaired && relayPermissionStore.consentEnabled {
+            return "接続済み"
+        }
+        return "未設定"
     }
 
     var body: some View {
@@ -44,29 +62,35 @@ struct SettingsView: View {
                     .tutorialTarget(.notificationCard, scrollID: true)
                     .riseIn()
 
-                SectionHeading(title: "管理")
+                SectionHeading(title: "日常設定")
                     .padding(.top, 28)
                     .padding(.bottom, 12)
-                managementCard
+                dailySettingsCard
                     .riseIn(index: 1)
 
-                SectionHeading(title: "データ")
+                SectionHeading(title: "連携・データ")
                     .padding(.top, 28)
                     .padding(.bottom, 12)
-                dataCard
+                integrationAndDataCard
                     .riseIn(index: 2)
 
-                if !premiumAccessManager.hasPremiumAccess {
-                    premiumCard
-                        .padding(.top, 28)
-                        .riseIn(index: 3)
-                }
+                SectionHeading(title: "プラン")
+                    .padding(.top, 28)
+                    .padding(.bottom, 12)
+                planSection
+                    .riseIn(index: 3)
+
+                SectionHeading(title: "詳細・開発者向け")
+                    .padding(.top, 28)
+                    .padding(.bottom, 12)
+                advancedEntryCard
+                    .riseIn(index: 4)
 
                 SectionHeading(title: "ヘルプ")
                     .padding(.top, 28)
                     .padding(.bottom, 12)
                 helpCard
-                    .riseIn(index: 4)
+                    .riseIn(index: 5)
 
                 appFooter
                     .padding(.top, 32)
@@ -85,11 +109,18 @@ struct SettingsView: View {
 
     // MARK: - Cards
 
-    private var managementCard: some View {
+    private var dailySettingsCard: some View {
         SettingsCard {
             VStack(spacing: 0) {
-                AppDesignPicker()
-                    .padding(16)
+                NavigationLink(value: Destination.bagList) {
+                    SettingsRowLabel(
+                        symbol: "bag.fill",
+                        tint: AppTheme.accent,
+                        title: "収納場所の編集",
+                        detail: L10n.format("%@件", String(bagCount))
+                    )
+                }
+                .buttonStyle(.plain)
 
                 SettingsDivider()
 
@@ -118,18 +149,6 @@ struct SettingsView: View {
 
                 SettingsDivider()
 
-                NavigationLink(value: Destination.bagList) {
-                    SettingsRowLabel(
-                        symbol: "bag.fill",
-                        tint: AppTheme.accent,
-                        title: "収納場所の編集",
-                        detail: L10n.format("%@件", String(bagCount))
-                    )
-                }
-                .buttonStyle(.plain)
-
-                SettingsDivider()
-
                 NavigationLink {
                     LanguageSettingsView()
                 } label: {
@@ -145,9 +164,25 @@ struct SettingsView: View {
         }
     }
 
-    private var dataCard: some View {
+    private var integrationAndDataCard: some View {
         SettingsCard {
             VStack(spacing: 0) {
+                NavigationLink {
+                    RelayHubView()
+                } label: {
+                    SettingsRowLabel(
+                        symbol: "checkmark.shield.fill",
+                        tint: relayPendingCount > 0 ? .orange : AppTheme.accent,
+                        title: "AI連携（MCP）",
+                        detail: relayPendingCount > 0 ? nil : relayStatusText,
+                        badgeText: relayPendingCount > 0 ? "\(relayPendingCount)件" : nil,
+                        badgeTint: .orange
+                    )
+                }
+                .buttonStyle(.plain)
+
+                SettingsDivider()
+
                 Button {
                     router.present(.exportJSON)
                 } label: {
@@ -171,33 +206,28 @@ struct SettingsView: View {
                     )
                 }
                 .buttonStyle(.plain)
+            }
+        }
+    }
 
-                SettingsDivider()
-
+    @ViewBuilder
+    private var planSection: some View {
+        if premiumAccessManager.hasPremiumAccess {
+            SettingsCard {
                 Button {
-                    router.present(.aiLink)
+                    premiumAccessManager.presentPlanOverview()
                 } label: {
                     SettingsRowLabel(
-                        symbol: "sparkles",
-                        tint: AppTheme.accent,
-                        title: "Muse連携"
-                    )
-                }
-                .buttonStyle(.plain)
-
-                SettingsDivider()
-
-                Button {
-                    router.present(.relayHub)
-                } label: {
-                    SettingsRowLabel(
-                        symbol: "checkmark.shield.fill",
-                        tint: AppTheme.accent,
-                        title: "AIリレー連携・承認"
+                        symbol: "crown.fill",
+                        tint: Color(light: 0xC69214, dark: 0xF3C969),
+                        title: "有料プラン",
+                        detail: "購入済み"
                     )
                 }
                 .buttonStyle(.plain)
             }
+        } else {
+            premiumCard
         }
     }
 
@@ -245,6 +275,21 @@ struct SettingsView: View {
             .contentShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous))
         }
         .buttonStyle(PressableButtonStyle(scale: 0.98))
+    }
+
+    private var advancedEntryCard: some View {
+        SettingsCard {
+            NavigationLink {
+                AdvancedSettingsView()
+            } label: {
+                SettingsRowLabel(
+                    symbol: "wrench.and.screwdriver.fill",
+                    tint: AppTheme.inkSecondary,
+                    title: "詳細設定"
+                )
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private var helpCard: some View {
@@ -313,6 +358,69 @@ struct SettingsView: View {
     }
 }
 
+// MARK: - Advanced Settings
+
+struct AdvancedSettingsView: View {
+    @Environment(Router.self) private var router
+    @Environment(GoogleDriveLinkManager.self) private var googleDriveLinkManager
+    @State private var legacyRefreshToken = 0
+
+    /// 既存利用者のみ移行・削除できるようにし、新規ユーザーや撮影時には非表示にする
+    private var shouldShowLegacyMuseLink: Bool {
+        let _ = legacyRefreshToken
+        return !ScreenshotMode.isActive
+            && !googleDriveLinkManager.isRestoring
+            && (SnapshotLinkSettings.isEnabled
+                || googleDriveLinkManager.isSignedIn
+                || SnapshotLinkKeychain.readWriteToken() != nil
+                || !SnapshotLinkSettings.endpointURLString
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                SectionHeading(title: "デザイン")
+                    .padding(.top, 16)
+                    .padding(.bottom, 12)
+                SettingsCard {
+                    AppDesignPicker()
+                        .padding(16)
+                }
+
+                if shouldShowLegacyMuseLink {
+                    SectionHeading(title: "非推奨の機能")
+                        .padding(.top, 28)
+                        .padding(.bottom, 12)
+                    SettingsCard {
+                        Button {
+                            router.present(.aiLink)
+                        } label: {
+                            SettingsRowLabel(
+                                symbol: "sparkles",
+                                tint: .orange,
+                                title: "旧Muse連携（非推奨）",
+                                detail: "移行・削除"
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 32)
+        }
+        .appScreenBackground()
+        .tint(AppTheme.accent)
+        .navigationTitle("詳細・開発者向け")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: router.presentedSheet?.id) { _, _ in
+            legacyRefreshToken &+= 1
+        }
+    }
+}
+
 // MARK: - Shared components
 
 /// 設定タブのカード面
@@ -357,6 +465,8 @@ struct SettingsRowLabel: View {
     let tint: Color
     let title: LocalizedStringKey
     var detail: String?
+    var badgeText: String? = nil
+    var badgeTint: Color = .orange
     var trailingSymbol = "chevron.right"
 
     var body: some View {
@@ -371,7 +481,14 @@ struct SettingsRowLabel: View {
 
             Spacer(minLength: 8)
 
-            if let detail {
+            if let badgeText {
+                Text(badgeText)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(badgeTint, in: Capsule())
+            } else if let detail {
                 Text(detail)
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.inkSecondary)
@@ -395,5 +512,6 @@ struct SettingsRowLabel: View {
         SettingsView()
     }
     .environment(Router())
+    .environment(GoogleDriveLinkManager.shared)
     .modelContainer(for: [Family.self], inMemory: true)
 }

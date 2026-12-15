@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// リレー連携のキルスイッチ・機能別個別権限（全15能力）・同意撤回を管理する設定画面
+/// AI連携（MCP）のキルスイッチ・機能別個別権限（全15能力）・同意撤回を管理する設定画面
 struct RelayPermissionsView: View {
     @State private var permissionStore = RelayPermissionStore.shared
     @State private var configStore = RelayConfigurationStore.shared
@@ -136,7 +136,7 @@ struct RelayPermissionsView: View {
         } message: {
             Text("読み取り・書き込みを含む全15機能の権限設定が初期値（不可）に戻ります。")
         }
-        .alert("同意を撤回してリレー上のデータを削除しますか？", isPresented: $showRevokeConsentAlert) {
+        .alert("同意を撤回して連携サーバー上のデータを削除しますか？", isPresented: $showRevokeConsentAlert) {
             Button("キャンセル", role: .cancel) {}
             Button("撤回して削除", role: .destructive) {
                 Task {
@@ -144,14 +144,14 @@ struct RelayPermissionsView: View {
                     defer { isProcessingAction = false }
                     do {
                         try await RelayApprovalCoordinator.shared.revokeConsentAndDeleteRelayData()
-                        statusBanner = .success("同意を撤回し、リレー上のデータを削除しました。")
+                        statusBanner = .success("同意を撤回し、連携サーバー上のデータを削除しました。")
                     } catch {
-                        statusBanner = .error("同意の撤回またはリレー上のデータ削除に失敗しました: \(error.localizedDescription)")
+                        statusBanner = .error("同意の撤回または連携サーバー上のデータ削除に失敗しました: \(error.localizedDescription)")
                     }
                 }
             }
         } message: {
-            Text("リレーへの送信を即時停止し、リレー上のキャッシュ・承認待ちコマンド・処理結果を削除します。全機能の権限も「不可」にリセットされます。")
+            Text("連携サーバーへの送信を即時停止し、連携サーバー上のキャッシュ・承認待ちコマンド・処理結果を削除します。全機能の権限も「不可」にリセットされます。")
         }
     }
 
@@ -378,7 +378,7 @@ struct RelayPermissionsView: View {
                     .foregroundStyle(AppTheme.ink)
             }
 
-            Text("リレー連携への同意を撤回すると、リレーへの送信を即時停止し、リレー上に保存されているスナップショットキャッシュ・未処理コマンド・処理結果をすべて削除します。")
+            Text("AI連携（MCP）への同意を撤回すると、連携サーバーへの送信を即時停止し、連携サーバー上に保存されているデータキャッシュ・未処理コマンド・処理結果をすべて削除します。")
                 .font(.caption)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -386,7 +386,7 @@ struct RelayPermissionsView: View {
             Button(role: .destructive) {
                 showRevokeConsentAlert = true
             } label: {
-                Label("同意を撤回してリレー上のデータを削除", systemImage: "xmark.shield.fill")
+                Label("同意を撤回して連携サーバー上のデータを削除", systemImage: "xmark.shield.fill")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
@@ -437,7 +437,7 @@ struct RelayPermissionsView: View {
                 permissions: permissionStore.permissionsPayloadForRelay()
             )
         } catch {
-            statusBanner = .error("リレーへの権限同期に失敗しました: \(error.localizedDescription)")
+            statusBanner = .error("連携サーバーへの権限同期に失敗しました: \(error.localizedDescription)")
         }
     }
 }

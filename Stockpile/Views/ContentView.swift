@@ -103,6 +103,7 @@ struct ContentView: View {
     @State private var cloudKitShareSuccessToken = UUID()
     @State private var pendingSharedFamilyRefreshTask: Task<Void, Never>?
     @State private var snapshotAutoUploadTrigger = 0
+    @State private var relaySnapshotAutoPushTrigger = 0
     @State private var showScreenshotAddItemFullScreen = false
     @State private var signatureCache = ContentViewSignatureCache()
     
@@ -110,20 +111,47 @@ struct ContentView: View {
         CurrentFamilyResolver.currentFamily(from: families)
     }
 
+    private var isRelayForegroundPollingEnabled: Bool {
+        scenePhase == .active
+            && !ScreenshotMode.isActive
+            && RelayPermissionStore.shared.consentEnabled
+            && RelayConfigurationStore.shared.isPaired
+            && !RelayPermissionStore.shared.killSwitchEnabled
+            && RelayConfigurationStore.shared.validatedRelayBaseURL != nil
+    }
+
+    private var relayForegroundPollingKey: String {
+        guard isRelayForegroundPollingEnabled else { return "inactive" }
+        return "active-\(currentFamily?.id.uuidString ?? "local")"
+    }
+
+    private var canAutoPresentRelayApproval: Bool {
+        router.presentedSheet == nil
+            && !tutorial.isActive
+            && !showInitialLanguageSelection
+            && !showLegacyGuide
+            && premiumAccessManager.presentedPaywall == nil
+            && !ScreenshotMode.isActive
+    }
+
+    private var shouldShowPendingApprovalBanner: Bool {
+        !RelayApprovalCoordinator.shared.pendingItems.isEmpty
+            && !RelayApprovalCoordinator.shared.isApprovalSheetPresented
+            && !ScreenshotMode.isActive
+    }
+
     private var notificationRescheduleSignature: String {
         signatureCache.notificationSignature(items: items, settings: notificationSettingsList.first)
     }
 
-    /// Muse連携の自動送信（S-05）用タスクID。
-    /// 内容のフィンガープリントが変わるたびにタスクが再起動され、
-    /// デバウンスとして働く。起動・復帰時はトリガーを進めて再評価する。
     private var snapshotAutoUploadTaskID: String {
+        // 無効時に不要なフィンガープリント計算を避けるためショートサーキットする
+        guard SnapshotLinkSettings.isEnabled else { return "disabled" }
         let scoped = SnapshotLinkScope.resolved(items: items, families: families)
         let fingerprint = signatureCache.snapshotFingerprint(items: scoped.items, family: scoped.family)
         return "\(fingerprint)#\(snapshotAutoUploadTrigger)"
     }
 
-    /// 薄いリレー向け最小化 snapshot v2 自動プッシュ用タスクID（既存 Drive/Worker 経路とは独立）。
     private var relaySnapshotAutoPushTaskID: String {
         let family = currentFamily
         let scopedItems = InventoryStore.scopedItems(items, family: family)
@@ -135,7 +163,7 @@ struct ContentView: View {
             categories: scopedCategories,
             familyName: family?.name
         )
-        return "\(fingerprint)#\(snapshotAutoUploadTrigger)#\(RelayPermissionStore.shared.consentEnabled)#\(RelayPermissionStore.shared.killSwitchEnabled)"
+        return "\(fingerprint)#\(relaySnapshotAutoPushTrigger)#\(RelayPermissionStore.shared.consentEnabled)#\(RelayPermissionStore.shared.killSwitchEnabled)"
     }
 
     var body: some View {
@@ -154,7 +182,9 @@ struct ContentView: View {
         .environment(router)
         .environment(tutorial)
         .premiumPaywallSheet()
-        .sheet(item: $router.presentedSheet) { sheet in
+        .sheet(item: $router.presentedSheet, onDismiss: {
+            router.handleSheetDismissed()
+        }) { sheet in
             sheetContent(for: sheet)
                 .environment(router)
                 .id(refreshToken)
@@ -182,11 +212,20 @@ struct ContentView: View {
             }
 
             _ = TrashRetentionService.purgeExpiredTrash(in: modelContext, family: currentFamily)
-            await refreshCloudKitSharedFamilies()
-            await RelayApprovalCoordinator.shared.refreshPendingCommands(
-                modelContext: modelContext,
-                family: currentFamily
-            )
+
+            // CloudKit 同期完了を待たずに承認キュー取得を並列実行して起動直後の検知遅延を防ぐ
+            let familyForLaunch = currentFamily
+            let cloudKitTask = Task { @MainActor in
+                await refreshCloudKitSharedFamilies()
+            }
+            let relayTask = Task { @MainActor in
+                await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                    modelContext: modelContext,
+                    family: familyForLaunch,
+                    trigger: .launch
+                )
+            }
+            _ = await (cloudKitTask.value, relayTask.value)
 
             presentPendingFirstLaunchFlowIfNeeded()
         }
@@ -234,25 +273,59 @@ struct ContentView: View {
                 familyName: family?.name
             )
         }
+        .task(id: relayForegroundPollingKey) {
+            guard isRelayForegroundPollingEnabled else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled else { return }
+                await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                    modelContext: modelContext,
+                    family: currentFamily,
+                    trigger: .foregroundPoll
+                )
+            }
+        }
         .onChange(of: scenePhase) { _, newValue in
             guard newValue == .active, !ScreenshotMode.isActive else { return }
-            snapshotAutoUploadTrigger += 1
+            if SnapshotLinkSettings.isEnabled {
+                snapshotAutoUploadTrigger += 1
+            }
+            relaySnapshotAutoPushTrigger += 1
             LocalDataRepairService(modelContext: modelContext).repairInvalidAndDuplicateRecordsIfNeeded()
             _ = TrashRetentionService.purgeExpiredTrash(in: modelContext, family: currentFamily)
             premiumAccessManager.refreshUsageState()
             requestRescheduleForCurrentData()
+            let familyForResume = currentFamily
             Task {
                 await premiumAccessManager.refresh()
                 await refreshCloudKitSharedFamilies()
+            }
+            Task {
                 await RelayApprovalCoordinator.shared.refreshPendingCommands(
                     modelContext: modelContext,
-                    family: currentFamily
+                    family: familyForResume,
+                    trigger: .foregroundResume
                 )
             }
             presentPendingFirstLaunchFlowIfNeeded()
         }
+        .onChange(of: RelayApprovalCoordinator.shared.autoPresentRequest) { _, newRequest in
+            guard newRequest != nil, canAutoPresentRelayApproval else { return }
+            let cid = RelayApprovalCoordinator.shared.consumeAutoPresentRequest()
+            router.presentReplacingCurrent(.relayApproval(commandId: cid))
+        }
         .onChange(of: router.presentedSheet?.id) { _, newValue in
             handleSheetChangeForTutorial(isPresented: newValue != nil)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .didReceiveRelayForegroundNotification)) { notification in
+            let cid = notification.userInfo.flatMap { RelayNotificationPayload.extractCommandId(from: $0) }
+            Task {
+                await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                    modelContext: modelContext,
+                    family: currentFamily,
+                    trigger: .foregroundNotification(commandId: cid)
+                )
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .didTapNotification)) { notification in
             _ = NotificationTapRelay.consumePending()
@@ -278,16 +351,28 @@ struct ContentView: View {
             pendingSharedFamilyRefreshTask = nil
         }
         .overlay(alignment: .top) {
-            if let cloudKitShareSuccessMessage {
-                CloudKitShareSuccessBanner(
-                    message: cloudKitShareSuccessMessage,
-                    onDismiss: dismissCloudKitShareSuccessBanner
-                )
-                .padding(.top, 8)
-                .padding(.horizontal, 16)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(1)
+            VStack(spacing: 8) {
+                if let cloudKitShareSuccessMessage {
+                    CloudKitShareSuccessBanner(
+                        message: cloudKitShareSuccessMessage,
+                        onDismiss: dismissCloudKitShareSuccessBanner
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if shouldShowPendingApprovalBanner {
+                    RelayPendingApprovalBanner(
+                        count: RelayApprovalCoordinator.shared.pendingItems.count
+                    ) {
+                        _ = RelayApprovalCoordinator.shared.consumeAutoPresentRequest()
+                        router.presentReplacingCurrent(.relayApproval(commandId: nil))
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
+            .padding(.top, 8)
+            .padding(.horizontal, 16)
+            .zIndex(1)
         }
         .task(id: cloudKitShareSuccessToken) {
             guard cloudKitShareSuccessMessage != nil else { return }
@@ -380,15 +465,10 @@ struct ContentView: View {
                     }
             }
         case .relayApproval(let commandId):
-            RelayApprovalSheet()
-                .onAppear {
-                    if let commandId, !commandId.isEmpty {
-                        RelayApprovalCoordinator.shared.openApprovalSheet(forCommandId: commandId)
-                    }
-                }
+            RelayApprovalSheet(initialCommandId: commandId)
         case .relaySetup(let relayURL, let token, let tokenId):
             NavigationStack {
-                RelaySetupWizardView(
+                RelayHubView(
                     initialRelayURL: relayURL,
                     initialPairingToken: token,
                     initialTokenId: tokenId
@@ -404,57 +484,57 @@ struct ContentView: View {
         }
     }
     
-    /// プッシュ通知タップ時のハンドリング
     private func handleNotificationTap(_ notification: Notification) {
         guard let userInfo = notification.userInfo else { return }
-        
-        // シートが開いている場合は閉じる
-        router.dismissSheet()
 
-        // リレー承認通知（APNs / ローカル通知）の場合 → 承認シートを起動
-        if let commandId = (userInfo["commandId"] as? String)
-            ?? (userInfo["relayCommandId"] as? String)
-            ?? (userInfo["deepLink"] as? String).flatMap({ URL(string: $0) }).flatMap({ url -> String? in
-                if case .approve(let id) = RelayDeepLink.parse(url) { return id ?? "" }
-                return nil
-            }) {
-            let resolvedId = commandId.isEmpty ? nil : commandId
+        if RelayNotificationPayload.isRelayNotification(userInfo) {
+            let resolvedId = RelayNotificationPayload.extractCommandId(from: userInfo)
             RelayApprovalCoordinator.shared.openApprovalSheet(forCommandId: resolvedId)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                router.present(.relayApproval(commandId: resolvedId))
+            router.presentReplacingCurrent(.relayApproval(commandId: resolvedId))
+            Task {
+                await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                    modelContext: modelContext,
+                    family: currentFamily,
+                    trigger: .foregroundNotification(commandId: resolvedId)
+                )
             }
             return
         }
-        
-        // 単一アイテムの場合 → アイテム詳細へ遷移
+
+        // 期限通知の遷移前に表示中シートを閉じる
+        router.dismissSheet()
+
         if let itemId = extractItemId(from: userInfo["itemId"]) {
             if let item = items.first(where: { $0.id == itemId }) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                Task { @MainActor in
+                    await Task.yield()
                     router.popToRoot()
                     router.push(.itemDetail(item))
                 }
             }
-        }
-        // 複数アイテムの場合 → ダッシュボード（すべて表示）へ遷移
-        else if userInfo["itemIds"] != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+        } else if userInfo["itemIds"] != nil {
+            Task { @MainActor in
+                await Task.yield()
                 router.popToRoot()
-                // ルートに戻るだけでOK（DashboardViewのselectedBagIdはデフォルトでnil=すべて）
             }
         }
     }
 
     private func handleRelayDeepLink(_ deepLink: RelayDeepLink) {
-        router.dismissSheet()
         switch deepLink {
         case .pair(let relayURL, let token, let tokenId):
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                router.present(.relaySetup(relayURL: relayURL, token: token, tokenId: tokenId))
-            }
+            router.presentReplacingCurrent(
+                .relaySetup(relayURL: relayURL, token: token, tokenId: tokenId)
+            )
         case .approve(let commandId):
             RelayApprovalCoordinator.shared.openApprovalSheet(forCommandId: commandId)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                router.present(.relayApproval(commandId: commandId))
+            router.presentReplacingCurrent(.relayApproval(commandId: commandId))
+            Task {
+                await RelayApprovalCoordinator.shared.refreshPendingCommands(
+                    modelContext: modelContext,
+                    family: currentFamily,
+                    trigger: .foregroundNotification(commandId: commandId)
+                )
             }
         }
     }
@@ -764,6 +844,35 @@ private struct CloudKitShareSuccessBanner: View {
         .padding(.leading, 16)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
+        .glassSurface(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+private struct RelayPendingApprovalBanner: View {
+    let count: Int
+    let onTapReview: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.title3)
+                .foregroundStyle(AppTheme.accent)
+
+            Text("AIからの承認待ちが \(count) 件あります")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AppTheme.ink)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button("確認", action: onTapReview)
+                .font(.subheadline.weight(.bold))
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .glassSurface(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }

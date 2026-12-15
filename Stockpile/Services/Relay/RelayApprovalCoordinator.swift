@@ -2,16 +2,48 @@ import Foundation
 import Observation
 import SwiftData
 
-/// リレー経由の承認キュー・自動適用・生体認証承認・キルスイッチ・同意撤回を統括するコーディネーター
 @MainActor
 @Observable
 final class RelayApprovalCoordinator {
+    enum RefreshTrigger: Sendable, Equatable {
+        case launch
+        case foregroundResume
+        case foregroundPoll
+        case foregroundNotification(commandId: String?)
+        case remoteNotification
+        case manual
+
+        fileprivate var priority: Int {
+            switch self {
+            case .manual: return 60
+            case .foregroundNotification: return 50
+            case .remoteNotification: return 40
+            case .foregroundResume: return 30
+            case .launch: return 20
+            case .foregroundPoll: return 10
+            }
+        }
+
+        fileprivate var commandId: String? {
+            if case .foregroundNotification(let commandId) = self {
+                return commandId
+            }
+            return nil
+        }
+    }
+
+    struct AutoPresentRequest: Equatable, Sendable {
+        let id: UUID
+        let commandId: String?
+    }
+
     static let shared = RelayApprovalCoordinator()
 
     private(set) var pendingItems: [RelayPendingItem] = []
     private(set) var isLoading = false
     private(set) var lastErrorMessage: String?
     private(set) var activeCommandId: String?
+    private(set) var autoPresentRequest: AutoPresentRequest?
     var isApprovalSheetPresented: Bool = false
 
     @ObservationIgnored private let apiClient: RelayAPIClientProtocol
@@ -21,6 +53,14 @@ final class RelayApprovalCoordinator {
     @ObservationIgnored private let idempotencyStore: RelayIdempotencyStore
     @ObservationIgnored private let auditLog: RelayAuditLogStore
     @ObservationIgnored private let biometricAuth: RelayBiometricAuthenticating
+
+    @ObservationIgnored private var inFlightRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var inFlightRefreshToken: UUID?
+    @ObservationIgnored private var pendingCoalescedTrigger: RefreshTrigger?
+    @ObservationIgnored private var pendingCoalescedContext: (modelContext: ModelContext, family: Family?, now: Date)?
+    @ObservationIgnored private var stateEpoch: UInt64 = 0
+    @ObservationIgnored private var isMutatingOrAuthenticating = false
+    @ObservationIgnored private var autoPromptedCommandIds: Set<String> = []
 
     init(
         apiClient: RelayAPIClientProtocol = RelayAPIClient(),
@@ -42,13 +82,103 @@ final class RelayApprovalCoordinator {
 
     // MARK: - Refresh & Dispatch
 
-    /// リレーから滞留中コマンドを取得し、失効・権限・重複競合（S5）を評価して
-    /// 自動適用・拒否書き戻し・承認キュー格納を行う。
     func refreshPendingCommands(
         modelContext: ModelContext,
         family: Family?,
-        now: Date = Date()
+        now: Date = Date(),
+        trigger: RefreshTrigger = .manual
     ) async {
+        // 承認・却下や生体認証中に定期ポーリングが割り込んで状態が揺れないようにスキップする
+        if trigger == .foregroundPoll && isMutatingOrAuthenticating {
+            return
+        }
+
+        if let existingTask = inFlightRefreshTask {
+            coalesceTrigger(trigger, modelContext: modelContext, family: family, now: now)
+            await existingTask.value
+            return
+        }
+
+        let runToken = UUID()
+        inFlightRefreshToken = runToken
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var currentTrigger: RefreshTrigger? = trigger
+            var currentContext = (modelContext: modelContext, family: family, now: now)
+
+            while let activeTrigger = currentTrigger {
+                guard !Task.isCancelled, self.inFlightRefreshToken == runToken else { break }
+                await self.performSingleRefresh(
+                    modelContext: currentContext.modelContext,
+                    family: currentContext.family,
+                    now: currentContext.now,
+                    trigger: activeTrigger,
+                    runToken: runToken
+                )
+                guard !Task.isCancelled, self.inFlightRefreshToken == runToken else { break }
+
+                if let nextTrigger = self.pendingCoalescedTrigger,
+                   let nextContext = self.pendingCoalescedContext {
+                    self.pendingCoalescedTrigger = nil
+                    self.pendingCoalescedContext = nil
+                    currentTrigger = nextTrigger
+                    currentContext = nextContext
+                } else {
+                    currentTrigger = nil
+                }
+            }
+
+            if self.inFlightRefreshToken == runToken {
+                self.inFlightRefreshTask = nil
+                self.inFlightRefreshToken = nil
+                if !self.isMutatingOrAuthenticating {
+                    self.isLoading = false
+                }
+            }
+        }
+
+        inFlightRefreshTask = task
+        await task.value
+    }
+
+    func cancelRefresh() {
+        pendingCoalescedTrigger = nil
+        pendingCoalescedContext = nil
+        inFlightRefreshToken = nil
+        inFlightRefreshTask?.cancel()
+        inFlightRefreshTask = nil
+        isLoading = false
+    }
+
+    private func coalesceTrigger(
+        _ incoming: RefreshTrigger,
+        modelContext: ModelContext,
+        family: Family?,
+        now: Date
+    ) {
+        if let existing = pendingCoalescedTrigger {
+            if incoming.priority >= existing.priority {
+                pendingCoalescedTrigger = incoming
+                pendingCoalescedContext = (modelContext: modelContext, family: family, now: now)
+            }
+        } else {
+            pendingCoalescedTrigger = incoming
+            pendingCoalescedContext = (modelContext: modelContext, family: family, now: now)
+        }
+    }
+
+    private func performSingleRefresh(
+        modelContext: ModelContext,
+        family: Family?,
+        now: Date,
+        trigger: RefreshTrigger,
+        runToken: UUID
+    ) async {
+        if trigger == .foregroundPoll && isMutatingOrAuthenticating {
+            return
+        }
+
         guard permissionStore.consentEnabled,
               configStore.isPaired,
               let baseURL = configStore.validatedRelayBaseURL
@@ -56,6 +186,11 @@ final class RelayApprovalCoordinator {
             pendingItems = []
             activeCommandId = nil
             lastErrorMessage = nil
+            autoPresentRequest = nil
+            autoPromptedCommandIds.removeAll()
+            if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
+                isLoading = false
+            }
             return
         }
 
@@ -64,10 +199,14 @@ final class RelayApprovalCoordinator {
             return
         }
 
-        isLoading = true
+        // ポーリング時に既存の承認候補がある状態で isLoading を立てると操作中ボタンが無効化されちらつくため抑制する
+        let shouldShowLoading = !(trigger == .foregroundPoll && !pendingItems.isEmpty)
+        if shouldShowLoading {
+            isLoading = true
+        }
         lastErrorMessage = nil
-        defer { isLoading = false }
 
+        let capturedEpoch = stateEpoch
         let authToken = configStore.readAuthToken()
         let fetched: [RelayPendingItem]
         do {
@@ -76,7 +215,25 @@ final class RelayApprovalCoordinator {
                 authToken: authToken
             )
         } catch {
+            if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
+                isLoading = false
+            }
+            if Task.isCancelled || inFlightRefreshToken != runToken || Self.isCancellationError(error) {
+                return
+            }
             lastErrorMessage = error.localizedDescription
+            return
+        }
+
+        guard !Task.isCancelled, inFlightRefreshToken == runToken else {
+            return
+        }
+
+        // 取得中に承認・却下・生体認証が走った場合、古いポーリング結果でゴースト復活させない
+        guard stateEpoch == capturedEpoch, !isMutatingOrAuthenticating else {
+            if !isMutatingOrAuthenticating {
+                isLoading = false
+            }
             return
         }
 
@@ -209,27 +366,46 @@ final class RelayApprovalCoordinator {
             }
         }
 
+        guard !Task.isCancelled, inFlightRefreshToken == runToken,
+              stateEpoch == capturedEpoch, !isMutatingOrAuthenticating else {
+            if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
+                isLoading = false
+            }
+            return
+        }
+
         pendingItems = nextPending
-        if let activeCommandId, !nextPending.contains(where: { $0.id == activeCommandId }) {
+        if let notifiedId = trigger.commandId,
+           nextPending.contains(where: { $0.id == notifiedId }) {
+            activeCommandId = notifiedId
+        } else if let activeCommandId, !nextPending.contains(where: { $0.id == activeCommandId }) {
             self.activeCommandId = nil
+        }
+
+        updateAutoPresentRequestIfNeeded(for: nextPending, preferredCommandId: trigger.commandId)
+
+        // 後続の結果書き戻しやスナップショット送信でローディング表示が居残らないよう、一覧確定直後に解除する
+        if inFlightRefreshToken == runToken && !isMutatingOrAuthenticating {
+            isLoading = false
         }
 
         if !resultsToSubmit.isEmpty {
             do {
                 try await submitResults(resultsToSubmit, baseURL: baseURL, authToken: authToken)
             } catch {
-                lastErrorMessage = error.localizedDescription
+                if !Task.isCancelled && !Self.isCancellationError(error) {
+                    lastErrorMessage = error.localizedDescription
+                }
             }
         }
 
-        if didAutoApply {
+        if didAutoApply && !Task.isCancelled {
             await pushCurrentSnapshot(modelContext: modelContext, family: family, force: true)
         }
     }
 
     // MARK: - Approve / Reject
 
-    /// 指定コマンドを生体認証のうえで単一／一括適用し、リレーへ書き戻した後にスナップショットを強制プッシュする。
     @discardableResult
     func approve(
         commandIds: [String],
@@ -245,6 +421,11 @@ final class RelayApprovalCoordinator {
             lastErrorMessage = "外部連携が無効またはキルスイッチがオンのため承認できません。"
             return []
         }
+
+        // 生体認証・適用中に進行中の古いポーリング結果で pendingItems が上書きされないよう世代を進める
+        isMutatingOrAuthenticating = true
+        stateEpoch &+= 1
+        defer { isMutatingOrAuthenticating = false }
 
         let reason: String
         if targets.count == 1, let only = targets.first {
@@ -313,6 +494,8 @@ final class RelayApprovalCoordinator {
 
         let processedIds = Set(targets.map(\.id))
         pendingItems.removeAll { processedIds.contains($0.id) }
+        autoPromptedCommandIds.subtract(processedIds)
+        stateEpoch &+= 1
         if let activeCommandId, processedIds.contains(activeCommandId) {
             self.activeCommandId = nil
         }
@@ -336,7 +519,6 @@ final class RelayApprovalCoordinator {
         return results
     }
 
-    /// 指定コマンドを却下し、リレーへ `rejected` として書き戻す。
     @discardableResult
     func reject(
         commandIds: [String],
@@ -345,6 +527,10 @@ final class RelayApprovalCoordinator {
         let targetIdSet = Set(commandIds)
         let targets = pendingItems.filter { targetIdSet.contains($0.id) }
         guard !targets.isEmpty else { return [] }
+
+        isMutatingOrAuthenticating = true
+        stateEpoch &+= 1
+        defer { isMutatingOrAuthenticating = false }
 
         isLoading = true
         lastErrorMessage = nil
@@ -377,6 +563,8 @@ final class RelayApprovalCoordinator {
 
         let processedIds = Set(targets.map(\.id))
         pendingItems.removeAll { processedIds.contains($0.id) }
+        autoPromptedCommandIds.subtract(processedIds)
+        stateEpoch &+= 1
         if let activeCommandId, processedIds.contains(activeCommandId) {
             self.activeCommandId = nil
         }
@@ -455,14 +643,17 @@ final class RelayApprovalCoordinator {
         permissionStore.revokeConsent()
         configStore.clearPairingAndSecrets()
         idempotencyStore.clear()
+        stateEpoch &+= 1
         pendingItems = []
         activeCommandId = nil
+        autoPresentRequest = nil
+        autoPromptedCommandIds.removeAll()
         isApprovalSheetPresented = false
 
         auditLog.record(
             action: "relay.data_deleted",
             status: "deleted",
-            summary: "リレー上のデータを削除し、同意・権限・ペアリング情報と承認キューをすべて消去しました"
+            summary: "連携サーバー上のデータを削除し、同意・権限・ペアリング情報と承認キューをすべて消去しました"
         )
     }
 
@@ -471,6 +662,63 @@ final class RelayApprovalCoordinator {
     func openApprovalSheet(forCommandId commandId: String? = nil) {
         activeCommandId = commandId
         isApprovalSheetPresented = true
+        autoPresentRequest = nil
+    }
+
+    func consumeAutoPresentRequest() -> String? {
+        guard let request = autoPresentRequest else { return nil }
+        autoPresentRequest = nil
+        return request.commandId
+    }
+
+    func markApprovalSheetPresented(commandId: String?) {
+        isApprovalSheetPresented = true
+        if let commandId, !commandId.isEmpty {
+            activeCommandId = commandId
+        }
+        autoPromptedCommandIds.formUnion(pendingItems.map(\.id))
+        autoPresentRequest = nil
+    }
+
+    func markApprovalSheetDismissed() {
+        isApprovalSheetPresented = false
+    }
+
+    private func updateAutoPresentRequestIfNeeded(
+        for nextPending: [RelayPendingItem],
+        preferredCommandId: String?
+    ) {
+        let currentIds = Set(nextPending.map(\.id))
+        autoPromptedCommandIds.formIntersection(currentIds)
+
+        let newIds = nextPending.map(\.id).filter { !autoPromptedCommandIds.contains($0) }
+        guard !newIds.isEmpty else { return }
+
+        // 同一 commandId で無限に再ポップアップしないよう、一度検知した ID は記録する
+        autoPromptedCommandIds.formUnion(newIds)
+        guard !isApprovalSheetPresented else { return }
+
+        let targetCommandId: String?
+        if let preferredCommandId, currentIds.contains(preferredCommandId) {
+            targetCommandId = preferredCommandId
+        } else {
+            targetCommandId = newIds.first
+        }
+        autoPresentRequest = AutoPresentRequest(id: UUID(), commandId: targetCommandId)
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        if case RelayAPIError.network(let detail) = error,
+           detail.localizedCaseInsensitiveContains("cancel") {
+            return true
+        }
+        return false
     }
 
     // MARK: - Private Helpers

@@ -47,6 +47,8 @@ final class Router {
     var familyPath = NavigationPath()
     var settingsPath = NavigationPath()
     var presentedSheet: Sheet?
+    /// 別シートの閉鎖完了を待ってから確実に次シートを提示するための保留スロット
+    var queuedSheetAfterDismiss: Sheet?
     /// 在庫タブで開いて表示するまとまり（ホームのジャンルカードなどから指定する）
     var stockFocusRequest: StockFocusRequest?
     /// 在庫の複数選択中など、下部のツールバーを使う画面でタブバーを隠す
@@ -124,7 +126,8 @@ final class Router {
             case .aiLink: return "aiLink"
             case .relayHub: return "relayHub"
             case .relayApproval(let commandId): return "relayApproval-\(commandId ?? "all")"
-            case .relaySetup(_, _, let tokenId): return "relaySetup-\(tokenId ?? "default")"
+            case .relaySetup(let relayURL, let token, let tokenId):
+                return "relaySetup-\(tokenId ?? "")-\(relayURL?.absoluteString ?? "")-\(token ?? "")"
             case .qrScanner: return "qrScanner"
             }
         }
@@ -147,6 +150,31 @@ final class Router {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(450))
             presentedSheet = sheet
+        }
+    }
+
+    /// 既存シートとの競合を避けて決定論的にシートを切り替える（承認シート表示中の再通知は閉じずに維持）
+    @MainActor
+    func presentReplacingCurrent(_ sheet: Sheet) {
+        if case .relayApproval = presentedSheet, case .relayApproval = sheet {
+            return
+        }
+        guard presentedSheet != nil else {
+            queuedSheetAfterDismiss = nil
+            presentedSheet = sheet
+            return
+        }
+        queuedSheetAfterDismiss = sheet
+        presentedSheet = nil
+    }
+
+    /// `.sheet(onDismiss:)` から呼び出し、閉鎖完了後に保留シートを次ターンで提示する
+    @MainActor
+    func handleSheetDismissed() {
+        guard let next = queuedSheetAfterDismiss else { return }
+        queuedSheetAfterDismiss = nil
+        Task { @MainActor in
+            presentedSheet = next
         }
     }
 

@@ -73,7 +73,6 @@ final class RelayPermissionStore {
         return clampedLevel
     }
 
-    /// 明示的同意を有効化する
     func grantConsent(at date: Date = Date()) {
         consentEnabled = true
         consentGrantedAt = date
@@ -82,11 +81,10 @@ final class RelayPermissionStore {
         auditLog?.record(
             action: "consent.granted",
             status: "enabled",
-            summary: "リレー連携への明示的同意を有効にしました"
+            summary: "AI連携（MCP）への明示的同意を有効にしました"
         )
     }
 
-    /// 明示的同意を撤回し、全能力の権限を denied にリセットする
     func revokeConsent() {
         consentEnabled = false
         consentGrantedAt = nil
@@ -97,7 +95,7 @@ final class RelayPermissionStore {
         auditLog?.record(
             action: "consent.revoked",
             status: "revoked",
-            summary: "リレー連携の同意を撤回し、全能力を「不可」にリセットしました"
+            summary: "AI連携（MCP）の同意を撤回し、全能力を「不可」にリセットしました"
         )
     }
 
