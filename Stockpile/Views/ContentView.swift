@@ -79,6 +79,8 @@ struct ContentView: View {
     @State private var router = Router()
     @AppStorage(AppDesign.storageKey) private var design: AppDesign = .modern
     @State private var showLegacyGuide = false
+    @State private var showRefreshGuide = false
+    @State private var readiness = ReadinessStore()
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @Environment(LocalizationController.self) private var localizationController
@@ -130,6 +132,7 @@ struct ContentView: View {
             && !tutorial.isActive
             && !showInitialLanguageSelection
             && !showLegacyGuide
+            && !showRefreshGuide
             && premiumAccessManager.presentedPaywall == nil
             && !ScreenshotMode.isActive
     }
@@ -170,23 +173,27 @@ struct ContentView: View {
         let refreshToken = localizationController.uiRefreshToken
 
         Group {
-            if design == .legacy {
+            switch design {
+            case .legacy:
                 LegacyRootView()
-            } else {
-                MainTabView()
-                    .tint(AppTheme.accent)
+            case .modern:
+                MainTabView().tint(AppTheme.accent)
+            case .refreshed:
+                RefreshMainView()
             }
         }
         .id(refreshToken)
         .localizedRefresh()
         .environment(router)
         .environment(tutorial)
+        .environment(\.readinessStore, readiness)
         .premiumPaywallSheet()
         .sheet(item: $router.presentedSheet, onDismiss: {
             router.handleSheetDismissed()
         }) { sheet in
             sheetContent(for: sheet)
                 .environment(router)
+                .environment(\.readinessStore, readiness)
                 .id(refreshToken)
         }
         .task {
@@ -235,6 +242,7 @@ struct ContentView: View {
         .onChange(of: design) { _, newValue in
             tutorial.close()
             showLegacyGuide = false
+            showRefreshGuide = false
             router.switchDesign(to: newValue)
         }
         .onChange(of: tutorial.finishCount) { _, _ in
@@ -397,6 +405,12 @@ struct ContentView: View {
                 showLegacyGuide = false
             }
         }
+        .sheet(isPresented: $showRefreshGuide) {
+            RefreshDesignGuide {
+                hasCompletedFirstLaunchTutorial = true
+                showRefreshGuide = false
+            }
+        }
     }
     
     @ViewBuilder
@@ -544,6 +558,11 @@ struct ContentView: View {
         if design == .legacy {
             router.dismissSheet()
             showLegacyGuide = true
+            return
+        }
+        if design == .refreshed {
+            router.dismissSheet()
+            showRefreshGuide = true
             return
         }
         // 実際の画面の上に案内を重ねるので、開いている画面を閉じてホームから始める

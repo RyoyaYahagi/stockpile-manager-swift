@@ -107,7 +107,9 @@ enum InventoryGrouping: String, CaseIterable, Identifiable {
 struct DashboardView: View {
     /// このタブが表示されているか。非表示の間は重い派生データを作り直さない
     let isActive: Bool
+    var refreshed = false
 
+    @Environment(\.readinessStore) private var readiness
     @Environment(\.modelContext) private var modelContext
     @Environment(Router.self) private var router
     
@@ -131,6 +133,7 @@ struct DashboardView: View {
     @State private var showUndoSnackbar = false
     @State private var undoWorkItem: DispatchWorkItem?
     @State private var selectedExpiryFilter: ExpiryFilter = .all
+    @State private var missingCapacityOnly = false
     @State private var autoSyncedFamilyID: UUID?
     @State private var derivedCache = DashboardDerivedCache()
     
@@ -196,6 +199,7 @@ struct DashboardView: View {
         let categoryFilterBagId: UUID?
         let bagOrderRevision: Int
         let familyId: UUID?
+        let missingCapacityIDs: Set<UUID>?
     }
 
     private func derivedKey(items: [Item], bags: [Bag]) -> DerivedKey {
@@ -207,7 +211,10 @@ struct DashboardView: View {
             grouping: grouping,
             categoryFilterBagId: categoryFilterBagId,
             bagOrderRevision: bagOrderRevision,
-            familyId: currentFamily?.id
+            familyId: currentFamily?.id,
+            missingCapacityIDs: refreshed && missingCapacityOnly
+                ? Set(items.filter { readiness?.ledger?.measure(for: $0.readinessIdentity) == nil }.map(\.id))
+                : nil
         )
     }
 
@@ -270,6 +277,7 @@ struct DashboardView: View {
     private var isNarrowing: Bool {
         selectedExpiryFilter != .all
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (refreshed && missingCapacityOnly)
     }
 
     /// ジャンル表示のときだけ効く収納場所の絞り込み。
@@ -294,6 +302,9 @@ struct DashboardView: View {
                 return false
             }
             if hasSearchText, !SearchNormalizer.matches(item.name, queryForms: queryForms) {
+                return false
+            }
+            if refreshed && missingCapacityOnly && readiness?.ledger?.measure(for: item.readinessIdentity) != nil {
                 return false
             }
             return selectedExpiryFilter.matches(item.expiryStatus)
@@ -436,9 +447,14 @@ struct DashboardView: View {
                             .listRowBackground(Color.clear)
                         }
 
-                        ExpiryFilterControl(selection: $selectedExpiryFilter)
+                        ExpiryFilterControl(selection: $selectedExpiryFilter, refreshed: refreshed)
                             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                             .listRowBackground(Color.clear)
+
+                        if refreshed {
+                            Toggle("内容量が未入力の品だけ", isOn: $missingCapacityOnly)
+                                .accessibilityIdentifier("refresh.stock.unmeasured")
+                        }
                     }
                 }
 
@@ -470,7 +486,7 @@ struct DashboardView: View {
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(14)
-            .appScreenBackground()
+            .modifier(DashboardBackground(refreshed: refreshed))
             .onAppear { scrollToFocusedBag(using: proxy) }
             .onChange(of: router.stockFocusRequest?.token) { _, _ in scrollToFocusedBag(using: proxy) }
         }
@@ -658,6 +674,11 @@ struct DashboardView: View {
         if group.attentionCount > 0 {
             return "\(count) ・ " + L10n.format("要対応 %@件", String(group.attentionCount))
         }
+        if refreshed {
+            let unknown = group.items.filter { $0.expiryDate == nil }.count
+            if unknown > 0 { return "\(count) ・ " + L10n.format("期限なし %@件", String(unknown)) }
+            return count
+        }
         return "\(count) ・ " + L10n.string("すべて期限内")
     }
 
@@ -666,7 +687,8 @@ struct DashboardView: View {
             item: item,
             showsBag: grouping == .category,
             showsCategoryIcon: grouping == .storage,
-            isSelected: isSelectionMode ? selectedItems.contains(item.id) : nil
+            isSelected: isSelectionMode ? selectedItems.contains(item.id) : nil,
+            showsReadiness: refreshed
         )
             .riseIn(index: index, delayStep: 0.05)
             .contentShape(Rectangle())
@@ -691,7 +713,7 @@ struct DashboardView: View {
                 }
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             }
-            .listRowBackground(AppTheme.card)
+            .listRowBackground(refreshed ? RefreshPalette.surface : AppTheme.card)
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 Button(role: .destructive) {
                     deleteItem(item)
@@ -722,6 +744,14 @@ struct DashboardView: View {
     private func scrollToFocusedBag(using proxy: ScrollViewProxy) {
         guard let request = router.stockFocusRequest else { return }
         router.stockFocusRequest = nil
+        missingCapacityOnly = false
+        if case .expiryAttention = request.target {
+            selectedExpiryFilter = .attention
+            categoryFilterBagId = nil
+            searchText = ""
+            collapsedGroupIds.removeAll()
+            return
+        }
         let groupId: String
         switch request.target {
         case .bag(let bagId):
@@ -731,6 +761,8 @@ struct DashboardView: View {
             grouping = .category
             categoryFilterBagId = nil
             groupId = Self.categoryGroupPrefix + category.rawValue
+        case .expiryAttention:
+            return
         }
         selectedExpiryFilter = .all
         searchText = ""
@@ -989,10 +1021,11 @@ private struct InventoryGroupingControl: View {
 /// 期限での絞り込み（ガラスの切り替え。選択中の玉がスライドする）
 private struct ExpiryFilterControl: View {
     @Binding var selection: DashboardView.ExpiryFilter
+    var refreshed = false
     @Namespace private var namespace
 
     var body: some View {
-        HStack(spacing: 0) {
+        let rail = HStack(spacing: 0) {
             ForEach(DashboardView.ExpiryFilter.allCases, id: \.self) { filter in
                 let isSelected = selection == filter
                 Button {
@@ -1000,7 +1033,7 @@ private struct ExpiryFilterControl: View {
                         selection = filter
                     }
                 } label: {
-                    Text(filter.title)
+                    Text(refreshed && filter == .safe ? "30日超・期限なし" : filter.title)
                         .font(.footnote.weight(isSelected ? .bold : .medium))
                         .foregroundStyle(isSelected ? AppTheme.ink : AppTheme.inkSecondary)
                         .lineLimit(1)
@@ -1022,7 +1055,23 @@ private struct ExpiryFilterControl: View {
             }
         }
         .padding(4)
-        .glassSurface(in: Capsule())
+        if refreshed {
+            rail.background(RefreshPalette.surface, in: Capsule())
+        } else {
+            rail.glassSurface(in: Capsule())
+        }
+    }
+}
+
+private struct DashboardBackground: ViewModifier {
+    let refreshed: Bool
+
+    func body(content: Content) -> some View {
+        if refreshed {
+            content.scrollContentBackground(.hidden).background(RefreshPalette.canvas.ignoresSafeArea())
+        } else {
+            content.appScreenBackground()
+        }
     }
 }
 

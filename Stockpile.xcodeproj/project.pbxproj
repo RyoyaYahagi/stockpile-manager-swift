@@ -111,6 +111,12 @@
 		37CBD1B868E38F31EAC2C9C1 /* RelayCommandApplierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86E5F90D4F7EF4F7ED98E1E2 /* RelayCommandApplierTests.swift */; };
 		6A5615C8BD71EA9C2E3D04D6 /* RelaySnapshotAndDeepLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87DA39D5887FF781332AEAA5 /* RelaySnapshotAndDeepLinkTests.swift */; };
 		9F2C4A81B7E04D33A18C6E51 /* RelayForegroundApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F2C4A81B7E04D33A18C6E52 /* RelayForegroundApprovalTests.swift */; };
+		6FF569A2B475F6464F1322EB /* AppDesignPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92DC54517D1D50C7B0E8C48D /* AppDesignPreference.swift */; };
+		49E7C21C27D199F5593A3BF8 /* ReadinessFoundation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5147CCB3F0088621B47F7A4D /* ReadinessFoundation.swift */; };
+		79383D8B086ED092A70E7E03 /* ReadinessStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EBF9E92A9DC956DA2049B59 /* ReadinessStore.swift */; };
+		7466315213FB47BB1E21C914 /* RefreshMainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 235D4A540481BB2F88F91026 /* RefreshMainView.swift */; };
+		1575F18AA9BD5D15CD13C09C /* ReadinessViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D29F8AE72E86FAFC4EA7ADBD /* ReadinessViews.swift */; };
+		AA7624EFECB473A19987A8BD /* ReadinessDesignTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CC9BCF24491D3E2FE82826E /* ReadinessDesignTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -236,6 +242,12 @@
 		86E5F90D4F7EF4F7ED98E1E2 /* RelayCommandApplierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayCommandApplierTests.swift; sourceTree = "<group>"; };
 		87DA39D5887FF781332AEAA5 /* RelaySnapshotAndDeepLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelaySnapshotAndDeepLinkTests.swift; sourceTree = "<group>"; };
 		9F2C4A81B7E04D33A18C6E52 /* RelayForegroundApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayForegroundApprovalTests.swift; sourceTree = "<group>"; };
+		92DC54517D1D50C7B0E8C48D /* AppDesignPreference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppDesignPreference.swift"; path = "Models/AppDesignPreference.swift"; sourceTree = "<group>"; };
+		5147CCB3F0088621B47F7A4D /* ReadinessFoundation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ReadinessFoundation.swift"; path = "Models/ReadinessFoundation.swift"; sourceTree = "<group>"; };
+		7EBF9E92A9DC956DA2049B59 /* ReadinessStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ReadinessStore.swift"; path = "Services/ReadinessStore.swift"; sourceTree = "<group>"; };
+		235D4A540481BB2F88F91026 /* RefreshMainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RefreshMainView.swift"; path = "Views/Root/RefreshMainView.swift"; sourceTree = "<group>"; };
+		D29F8AE72E86FAFC4EA7ADBD /* ReadinessViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ReadinessViews.swift"; path = "Views/Root/ReadinessViews.swift"; sourceTree = "<group>"; };
+		9CC9BCF24491D3E2FE82826E /* ReadinessDesignTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ReadinessDesignTests.swift"; path = "ReadinessDesignTests.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -279,6 +291,11 @@
 		301 /* Stockpile */ = {
 			isa = PBXGroup;
 			children = (
+				D29F8AE72E86FAFC4EA7ADBD /* ReadinessViews.swift */,
+				235D4A540481BB2F88F91026 /* RefreshMainView.swift */,
+				7EBF9E92A9DC956DA2049B59 /* ReadinessStore.swift */,
+				5147CCB3F0088621B47F7A4D /* ReadinessFoundation.swift */,
+				92DC54517D1D50C7B0E8C48D /* AppDesignPreference.swift */,
 				EFB79FE50E938C11551F618C /* LegacyBagListView.swift */,
 				26ED072693C6509C3A35EA78 /* LegacyDashboardView.swift */,
 				E0A3E79D844A32A64BE90B7E /* LegacyFamilySettingsView.swift */,
@@ -503,6 +520,7 @@
 		A4B100000000000000000301 /* StockpileTests */ = {
 			isa = PBXGroup;
 			children = (
+				9CC9BCF24491D3E2FE82826E /* ReadinessDesignTests.swift */,
 				A4B100000000000000000005 /* AppLocalizationTests.swift */,
 				A4B100000000000000000006 /* SnapshotLinkTests.swift */,
 				A4B100000000000000000004 /* PremiumAccessManagerTests.swift */,
@@ -665,6 +683,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				1575F18AA9BD5D15CD13C09C /* ReadinessViews.swift in Sources */,
+				7466315213FB47BB1E21C914 /* RefreshMainView.swift in Sources */,
+				79383D8B086ED092A70E7E03 /* ReadinessStore.swift in Sources */,
+				49E7C21C27D199F5593A3BF8 /* ReadinessFoundation.swift in Sources */,
+				6FF569A2B475F6464F1322EB /* AppDesignPreference.swift in Sources */,
 				F01 /* SnapshotLinkService.swift in Sources */,
 				F02 /* AILinkSettingsView.swift in Sources */,
 				F03 /* SnapshotAutoUpload.swift in Sources */,
@@ -760,6 +783,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA7624EFECB473A19987A8BD /* ReadinessDesignTests.swift in Sources */,
 				A4B100000000000000000105 /* SnapshotLinkTests.swift in Sources */,
 				A4B100000000000000000104 /* AppLocalizationTests.swift in Sources */,
 				A4B100000000000000000103 /* PremiumAccessManagerTests.swift in Sources */,

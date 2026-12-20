@@ -455,3 +455,18 @@
 "%@種類のうち %@種類" = "%2$@ of %1$@ types";
 "%@がまだありません。" = "No %@ yet.";
 "、" = ", ";
+
+/* Readiness redesign: navigation labels */
+"旧デザイン（現行）" = "Previous design (current layout)";
+"Legacy（従来版）" = "Legacy (older layout)";
+"買うもの" = "Shopping list";
+"点検を始める" = "Start a readiness review";
+"備えの点検" = "Readiness review";
+"点検結果" = "Review results";
+"世帯と日数" = "Household and days";
+"内容量を確認" = "Review package quantity";
+"内容量が未入力の品だけ" = "Only items without package quantities";
+"持っていない" = "Not on hand";
+"詳細設定" = "Advanced settings";
+"家族と共有" = "Family sharing";
+"点検する" = "Run review";

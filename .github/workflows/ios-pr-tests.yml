@@ -1,0 +1,37 @@
+name: iOS PR Tests
+
+on:
+  pull_request:
+    paths:
+      - 'Stockpile/**'
+      - 'StockpileTests/**'
+      - 'Stockpile.xcodeproj/**'
+      - '.github/workflows/ios-pr-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: Build and test on iPhone Simulator
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Build and test without signing or release
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIMULATOR_ID="$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')"
+          xcodebuild test \
+            -project Stockpile.xcodeproj \
+            -scheme Stockpile \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/stockpile-pr-derived" \
+            -resultBundlePath "$RUNNER_TEMP/stockpile-pr.xcresult" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO

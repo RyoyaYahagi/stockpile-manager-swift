@@ -112,6 +112,9 @@ struct SettingsView: View {
     private var dailySettingsCard: some View {
         SettingsCard {
             VStack(spacing: 0) {
+                AppDesignPicker(showsLegacy: false)
+                    .padding(16)
+                SettingsDivider()
                 NavigationLink(value: Destination.bagList) {
                     SettingsRowLabel(
                         symbol: "bag.fill",

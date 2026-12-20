@@ -7,6 +7,8 @@ struct ItemRow: View {
     var showsCategoryIcon = false
     /// 選択モード中は選択状態、それ以外は nil
     var isSelected: Bool? = nil
+    var showsReadiness = false
+    @Environment(\.readinessStore) private var readiness
 
     var body: some View {
         let expiryStatus = item.expiryStatus
@@ -53,6 +55,11 @@ struct ItemRow: View {
                 .font(.caption)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .lineLimit(1)
+
+                if showsReadiness {
+                    Text(readiness?.ledger?.measure(for: item.readinessIdentity)?.display ?? "内容量：不明")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Spacer(minLength: 8)

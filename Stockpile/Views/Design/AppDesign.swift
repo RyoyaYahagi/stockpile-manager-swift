@@ -1,20 +1,11 @@
 import SwiftUI
 
-enum AppDesign: String, CaseIterable, Identifiable {
-    case modern
-    case legacy
-
-    static let storageKey = "settings.appDesign"
-    var id: String { rawValue }
-
-    static func stored(in defaults: UserDefaults = .standard) -> AppDesign {
-        defaults.string(forKey: storageKey).flatMap(AppDesign.init(rawValue:)) ?? .modern
-    }
-
+extension AppDesign {
     var title: String {
         switch self {
-        case .modern: return L10n.string("新デザイン")
-        case .legacy: return L10n.string("旧デザイン")
+        case .refreshed: return L10n.string("新デザイン")
+        case .modern: return L10n.string("旧デザイン（現行）")
+        case .legacy: return L10n.string("Legacy（従来版）")
         }
     }
 }
@@ -22,19 +13,16 @@ enum AppDesign: String, CaseIterable, Identifiable {
 /// Both settings screens use the same persisted preference.
 struct AppDesignPicker: View {
     @AppStorage(AppDesign.storageKey) private var design: AppDesign = .modern
+    var showsLegacy = true
 
     var body: some View {
         Menu {
-            ForEach(AppDesign.allCases) { option in
-                Button {
-                    design = option
-                } label: {
-                    if design == option {
-                        Label(option.title, systemImage: "checkmark")
-                    } else {
-                        Text(option.title)
-                    }
-                }
+            ForEach(AppDesign.primaryChoices) { option in
+                optionButton(option)
+            }
+            if showsLegacy {
+                Divider()
+                optionButton(.legacy)
             }
         } label: {
             HStack {
@@ -52,6 +40,19 @@ struct AppDesignPicker: View {
         .accessibilityLabel(Text("デザイン"))
         .accessibilityValue(design.title)
         .accessibilityIdentifier("settings.design")
+    }
+
+    private func optionButton(_ option: AppDesign) -> some View {
+        Button {
+            design = option
+        } label: {
+            if design == option {
+                Label(option.title, systemImage: "checkmark")
+            } else {
+                Text(option.title)
+            }
+        }
+        .accessibilityIdentifier("settings.design." + option.rawValue)
     }
 }
 
