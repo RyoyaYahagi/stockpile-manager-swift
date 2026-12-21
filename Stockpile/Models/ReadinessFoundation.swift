@@ -128,6 +128,26 @@ struct ReadinessWaterInput {
     let isActive: Bool
 }
 
+/// A single unresolved inventory ID can require more than one input.
+struct ReadinessWaterQuestion: Equatable, Identifiable {
+    enum Reason: String, CaseIterable {
+        case volume, expiry, quantity, duplicate, calculation
+
+        var title: String {
+            switch self {
+            case .volume: "内容量未入力"
+            case .expiry: "期限未確認"
+            case .quantity: "数量を要確認"
+            case .duplicate: "重複する登録を要確認"
+            case .calculation: "内容量と数量を要確認"
+            }
+        }
+    }
+
+    let id: UUID
+    let reasons: [Reason]
+}
+
 struct ReadinessConfirmedItem: Codable, Equatable {
     let identity: ReadinessItemIdentity
     let measure: ReadinessMeasure
@@ -155,6 +175,68 @@ enum ReadinessChecklist: String, Codable, CaseIterable, Identifiable {
         case .pets: "ペットの備え"
         }
     }
+}
+
+/// Inventory links are evidence of registration, never saved answers or availability claims.
+enum ReadinessLinkCategory {
+    case staples, sideDishes, hygiene, medicine, powerAndLight, drinks, unassigned
+
+    var exactRow: ReadinessChecklist? {
+        switch self {
+        case .staples: .staples
+        case .sideDishes: .preservedFood
+        default: nil
+        }
+    }
+
+    var possibleRows: [ReadinessChecklist] {
+        switch self {
+        case .hygiene: [.portableToilet, .paper, .personal]
+        case .medicine: [.firstAid]
+        case .powerAndLight: [.light, .matches, .stove]
+        default: []
+        }
+    }
+
+    var isReviewedAsDrink: Bool {
+        if case .drinks = self { return true }
+        return false
+    }
+}
+
+struct ReadinessLinkInput {
+    let id: UUID
+    let familyID: UUID?
+    let category: ReadinessLinkCategory
+    let isActive: Bool
+}
+
+struct ReadinessAssortmentLinks {
+    private var linksByRow: [ReadinessChecklist: [UUID]] = [:]
+    private var possibleByRow: [ReadinessChecklist: [UUID]] = [:]
+    private(set) var unlinkedIDs: [UUID] = []
+
+    init(in scope: ReadinessScope, inputs: [ReadinessLinkInput]) {
+        let scoped = inputs.filter { $0.isActive && $0.familyID == scope.familyID }
+        let groups = Dictionary(grouping: scoped, by: \.id)
+        for id in groups.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let group = groups[id], let item = group.first else { continue }
+            if group.count == 1, let row = item.category.exactRow {
+                linksByRow[row, default: []].append(id)
+            } else if group.contains(where: { !$0.category.isReviewedAsDrink }) {
+                unlinkedIDs.append(id)
+                let possible = Set(group.flatMap { entry in
+                    entry.category.possibleRows + (entry.category.exactRow.map { [$0] } ?? [])
+                })
+                for row in possible {
+                    possibleByRow[row, default: []].append(id)
+                }
+            }
+        }
+    }
+
+    func linkedIDs(for row: ReadinessChecklist) -> [UUID] { linksByRow[row] ?? [] }
+    func possibleIDs(for row: ReadinessChecklist) -> [UUID] { possibleByRow[row] ?? [] }
 }
 
 enum ReadinessChecklistAnswer: String, Codable, CaseIterable, Identifiable {
@@ -276,16 +358,17 @@ struct ReadinessLedger: Codable, Equatable {
         let guideML = plan.map { $0.people * $0.days * ReadinessWaterResult.dailyML }
         var confirmed = 0
         var matchedRecords = 0
-        var questionCount = 0
+        var questions: [ReadinessWaterQuestion] = []
         var expiredCount = 0
 
         // Do not silently reuse measurements when the product changed or in a different household.
-        // A disabled/deleted row can neither contribute nor count as a present record.
         let scoped = inputs.filter { $0.isActive && $0.identity.familyID == scope.familyID }
-        for group in Dictionary(grouping: scoped, by: { $0.identity.id }).values {
+        let groups = Dictionary(grouping: scoped, by: { $0.identity.id })
+        for id in groups.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let group = groups[id] else { continue }
             guard group.count == 1, let candidate = group.first else {
                 if group.contains(where: { $0.mayBeWater || measure(for: $0.identity)?.drinkingWater == true }) {
-                    questionCount += 1
+                    questions.append(.init(id: id, reasons: [.duplicate]))
                 }
                 continue
             }
@@ -293,21 +376,21 @@ struct ReadinessLedger: Codable, Equatable {
             guard candidate.mayBeWater || saved?.drinkingWater == true else { continue }
             if let saved, !saved.drinkingWater { continue }
 
-            guard (0...9_999).contains(candidate.quantity), let saved, saved.drinkingWater else {
-                questionCount += 1
+            var reasons: [ReadinessWaterQuestion.Reason] = []
+            if saved == nil { reasons.append(.volume) }
+            if !(0...9_999).contains(candidate.quantity) { reasons.append(.quantity) }
+            if candidate.quantity > 0, candidate.expiry == nil { reasons.append(.expiry) }
+            guard reasons.isEmpty, let saved else {
+                questions.append(.init(id: id, reasons: reasons))
                 continue
             }
-            // A zero count is known only on an explicitly confirmed drinking-water item.
-            // A category-inferred beverage with no stock is not evidence of a water registration.
+            // Zero is known only when the person has explicitly confirmed this drinking-water item.
             if candidate.quantity == 0 {
                 matchedRecords += 1
                 continue
             }
-            guard let expiry = candidate.expiry else {
-                questionCount += 1
-                continue
-            }
-            if calendar.startOfDay(for: expiry) < calendar.startOfDay(for: date) {
+            if let expiry = candidate.expiry,
+               calendar.startOfDay(for: expiry) < calendar.startOfDay(for: date) {
                 matchedRecords += 1
                 expiredCount += 1
                 continue
@@ -315,20 +398,20 @@ struct ReadinessLedger: Codable, Equatable {
             let amount = candidate.quantity.multipliedReportingOverflow(by: saved.amount)
             let sum = confirmed.addingReportingOverflow(amount.partialValue)
             guard !amount.overflow, !sum.overflow else {
-                questionCount += 1
+                questions.append(.init(id: id, reasons: [.calculation]))
                 continue
             }
             matchedRecords += 1
             confirmed = sum.partialValue
         }
         let status: ReadinessWaterResult.Status
-        if let guideML, matchedRecords > 0, questionCount == 0 {
+        if let guideML, matchedRecords > 0, questions.isEmpty {
             status = confirmed < guideML ? .belowGuide : .withinGuide
         } else {
             status = .unknown
         }
         return .init(status: status, plan: plan, on: date, confirmedML: matchedRecords > 0 ? confirmed : nil,
-                     guideML: guideML, unknownCount: questionCount, expiredCount: expiredCount)
+                     guideML: guideML, questions: questions, expiredCount: expiredCount)
     }
 }
 
@@ -353,8 +436,14 @@ struct ReadinessWaterResult: Equatable {
     let on: Date
     let confirmedML: Int?
     let guideML: Int?
-    let unknownCount: Int
+    let questions: [ReadinessWaterQuestion]
     let expiredCount: Int
+
+    var unknownCount: Int { questions.count }
+
+    func count(for reason: ReadinessWaterQuestion.Reason) -> Int {
+        questions.count(where: { $0.reasons.contains(reason) })
+    }
 
     var gapML: Int? {
         guard status == .belowGuide, let guideML, let confirmedML else { return nil }

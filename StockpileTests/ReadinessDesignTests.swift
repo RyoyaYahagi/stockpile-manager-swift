@@ -142,4 +142,49 @@ final class ReadinessDesignTests: XCTestCase {
         XCTAssertNil(ledger.measure(for: item.readinessIdentity))
         XCTAssertEqual(ledger.waterResult(in: scope, inputs: [item.readinessWaterInput], on: now).status, .unknown)
     }
+    func testUnknownWaterReasonsTrackTheSameRowUntilBothInputsAreConfirmed() {
+        let scope = ReadinessScope(familyID: nil)
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+        let item = Item(name: "テスト用 水", quantity: 3, category: "waterDrink")
+        var ledger = ReadinessLedger()
+        XCTAssertTrue(ledger.setPlan(.init(adults: 2, days: 7), in: scope))
+        var result = ledger.waterResult(in: scope, inputs: [item.readinessWaterInput], on: now)
+        XCTAssertEqual(result.guideML, 42_000)
+        XCTAssertEqual(result.questions, [.init(id: item.id, reasons: [.volume, .expiry])])
+        XCTAssertNil(result.confirmedML)
+        XCTAssertTrue(ledger.setMeasure(.init(amount: 2000, unit: .milliliters, drinkingWater: true),
+                                        for: item.readinessIdentity))
+        result = ledger.waterResult(in: scope, inputs: [item.readinessWaterInput], on: now)
+        XCTAssertEqual(result.questions, [.init(id: item.id, reasons: [.expiry])])
+        XCTAssertEqual(result.status, .unknown)
+        item.expiryDate = now.addingTimeInterval(86_400)
+        result = ledger.waterResult(in: scope, inputs: [item.readinessWaterInput], on: now)
+        XCTAssertTrue(result.questions.isEmpty)
+        XCTAssertEqual(result.confirmedML, 6_000)
+        XCTAssertEqual(result.status, .belowGuide)
+        XCTAssertEqual(item.quantity, 3)
+    }
+
+    func testOnlyStoredUnambiguousCategoriesLinkWithoutWritingAnswers() {
+        let scope = ReadinessScope(familyID: nil)
+        let staple = Item(name: "テスト用 ご飯", quantity: 3, category: "stapleFood")
+        let side = Item(name: "テスト用 缶詰", category: "sideDish")
+        let inferred = Item(name: "テスト用 アルファ米")
+        let custom = Item(name: "テスト用 分類済み", category: "stapleFood", customCategoryId: UUID())
+        let hygiene = Item(name: "テスト用 マスク", category: "hygiene")
+        let l = ReadinessLedger()
+        let input = [staple, side, inferred, custom, hygiene].map(\.readinessLinkInput)
+        let links = ReadinessAssortmentLinks(in: scope, inputs: input)
+        XCTAssertEqual(links.linkedIDs(for: .staples), [staple.id])
+        XCTAssertEqual(links.linkedIDs(for: .preservedFood), [side.id])
+        XCTAssertEqual(Set(links.unlinkedIDs), Set([inferred.id, custom.id, hygiene.id]))
+        XCTAssertEqual(links.possibleIDs(for: .paper), [hygiene.id])
+        XCTAssertTrue(links.linkedIDs(for: .paper).isEmpty)
+        XCTAssertEqual(l.answer(.staples, in: scope), .unknown)
+        XCTAssertTrue(l.shopping(in: scope).isEmpty)
+        XCTAssertNil(inferred.category)
+        XCTAssertNotNil(custom.customCategoryId)
+        XCTAssertEqual(staple.quantity, 3)
+    }
+
 }
