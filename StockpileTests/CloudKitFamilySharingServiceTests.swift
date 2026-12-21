@@ -335,9 +335,10 @@ final class CloudKitFamilySharingServiceTests: XCTestCase {
         harness.context.insert(item)
         try harness.context.save()
 
+        let missingRecord = CloudKitSharingError.recordNotFound
         let backend = FakeCloudKitFamilySharingBackend()
         backend.fetchRecordHandler = { _, _ in
-            throw CloudKitSharingError.recordNotFound
+            throw missingRecord
         }
         let service = CloudKitFamilySharingService(modelContext: harness.context, backend: backend)
 
@@ -345,7 +346,7 @@ final class CloudKitFamilySharingServiceTests: XCTestCase {
             guard case let CloudKitSharingError.shareDataNotUploaded(detail) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
-            XCTAssertTrue(detail.contains("CloudKit上のレコードが見つかりません"))
+            XCTAssertEqual(detail, missingRecord.localizedDescription)
         }
 
         XCTAssertTrue(family.cloudKitPendingSync)
@@ -438,8 +439,10 @@ final class CloudKitFamilySharingServiceTests: XCTestCase {
 
         await XCTAssertThrowsErrorAsync(try await service.prepareShare(for: family)) { error in
             XCTAssertEqual(error as? CloudKitSharingError, .iCloudStorageQuotaExceeded)
-            XCTAssertTrue(error.localizedDescription.contains("iCloudストレージの空き容量"))
-            XCTAssertFalse(error.localizedDescription.contains("Quota exceeded"))
+            let actionableMessage = L10n.string(
+                "iCloudストレージの空き容量が不足しているため、共有データを保存できません。設定アプリの「Apple Account」→「iCloud」→「ストレージ」で空き容量を確保してから、もう一度お試しください。端末内のデータは削除されていません。"
+            )
+            XCTAssertEqual(error.localizedDescription, actionableMessage)
         }
     }
 
