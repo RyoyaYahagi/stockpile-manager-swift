@@ -169,9 +169,8 @@ struct ContentView: View {
         return "\(fingerprint)#\(relaySnapshotAutoPushTrigger)#\(RelayPermissionStore.shared.consentEnabled)#\(RelayPermissionStore.shared.killSwitchEnabled)"
     }
 
-    var body: some View {
-        let refreshToken = localizationController.uiRefreshToken
-
+    // Separate the SwiftUI modifier chains so each resolves its own opaque view type.
+    private func launchContent(refreshToken: UUID) -> some View {
         Group {
             switch design {
             case .legacy:
@@ -256,6 +255,10 @@ struct ContentView: View {
             guard !ScreenshotMode.isActive else { return }
             requestRescheduleForCurrentData()
         }
+    }
+
+    private func reactiveContent(refreshToken: UUID) -> some View {
+        launchContent(refreshToken: refreshToken)
         .task(id: snapshotAutoUploadTaskID) {
             guard !ScreenshotMode.isActive else { return }
             // デバウンス: 連続変更ではこのタスクが再起動され続けるため、
@@ -267,19 +270,7 @@ struct ContentView: View {
                 items: scoped.items, familyName: scoped.family?.name)
         }
         .task(id: relaySnapshotAutoPushTaskID) {
-            guard !ScreenshotMode.isActive else { return }
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
-            let family = currentFamily
-            let scopedItems = InventoryStore.scopedItems(items, family: family)
-            let scopedBags = InventoryStore.scopedBags(bags, family: family)
-            let scopedCategories = InventoryStore.scopedCustomCategories(customCategories, family: family)
-            _ = await RelaySnapshotPusher.shared.pushIfNeeded(
-                items: scopedItems,
-                bags: scopedBags,
-                categories: scopedCategories,
-                familyName: family?.name
-            )
+            await pushRelaySnapshotAfterDebounce()
         }
         .task(id: relayForegroundPollingKey) {
             guard isRelayForegroundPollingEnabled else { return }
@@ -358,6 +349,11 @@ struct ContentView: View {
             pendingSharedFamilyRefreshTask?.cancel()
             pendingSharedFamilyRefreshTask = nil
         }
+    }
+
+    var body: some View {
+        let refreshToken = localizationController.uiRefreshToken
+        reactiveContent(refreshToken: refreshToken)
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
                 if let cloudKitShareSuccessMessage {
@@ -413,6 +409,23 @@ struct ContentView: View {
         }
     }
     
+    @MainActor
+    private func pushRelaySnapshotAfterDebounce() async {
+        guard !ScreenshotMode.isActive else { return }
+        try? await Task.sleep(for: .seconds(3))
+        guard !Task.isCancelled else { return }
+        let family = currentFamily
+        let scopedItems = InventoryStore.scopedItems(items, family: family)
+        let scopedBags = InventoryStore.scopedBags(bags, family: family)
+        let scopedCategories = InventoryStore.scopedCustomCategories(customCategories, family: family)
+        _ = await RelaySnapshotPusher.shared.pushIfNeeded(
+            items: scopedItems,
+            bags: scopedBags,
+            categories: scopedCategories,
+            familyName: family?.name
+        )
+    }
+
     @ViewBuilder
     private func sheetContent(for sheet: Router.Sheet) -> some View {
         switch sheet {
