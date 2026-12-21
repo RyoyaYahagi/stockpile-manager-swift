@@ -136,7 +136,9 @@ struct FamilySettingsView: View {
         }
         .appScreenBackground()
         .tint(AppTheme.accent)
-        .toolbar(.hidden, for: .navigationBar)
+        .toolbar(router.design == .refreshed ? .visible : .hidden, for: .navigationBar)
+        .navigationTitle(router.design == .refreshed ? "家族と共有" : "")
+        .navigationBarTitleDisplayMode(.inline)
         .localizedRefresh()
         .sheet(isPresented: $showRenameSheet) {
             NavigationStack {
@@ -278,12 +280,18 @@ struct FamilySettingsView: View {
                         .foregroundStyle(AppTheme.ink)
                         .lineLimit(2)
                         .minimumScaleFactor(0.8)
-                    Text(displayedMemberCount > 0
-                         ? L10n.format("%@人で備蓄を共有中", String(displayedMemberCount))
-                         : memberSectionFooter)
-                        .font(.subheadline)
-                        .foregroundStyle(AppTheme.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if router.design == .refreshed {
+                        Text("点検で使う世帯人数は、共有メンバーとは別に設定します。")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(displayedMemberCount > 0
+                             ? L10n.format("%@人で備蓄を共有中", String(displayedMemberCount))
+                             : memberSectionFooter)
+                            .font(.subheadline)
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button {
                         editedName = family.name
                         showRenameSheet = true

@@ -89,7 +89,9 @@ struct FamilySetupView: View {
         }
         .appScreenBackground()
         .tint(AppTheme.accent)
-        .toolbar(.hidden, for: .navigationBar)
+        .toolbar(router.design == .refreshed ? .visible : .hidden, for: .navigationBar)
+        .navigationTitle(router.design == .refreshed ? "家族と共有" : "")
+        .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .localizedRefresh()
     }

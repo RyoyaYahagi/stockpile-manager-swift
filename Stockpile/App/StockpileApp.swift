@@ -212,7 +212,7 @@ struct StockpileApp: App {
                     .environment(googleDriveLinkManager)
                     .environment(\.locale, localizationController.locale)
                     .modelContainer(container)
-                    .preferredColorScheme(design == .modern ? appearance.colorScheme : nil)
+                    .preferredColorScheme(design == .legacy ? nil : appearance.colorScheme)
                     .task {
                         CloudKitSyncRuntime.shared.configure(container: container)
                     }

@@ -112,7 +112,7 @@ struct GlassTabBar: View {
     @ViewBuilder
     private var tabCapsule: some View {
         let content = HStack(spacing: 0) {
-            ForEach(AppTab.allCases, id: \.self) { tab in
+            ForEach(AppTab.currentDesignTabs, id: \.self) { tab in
                 tabButton(tab)
             }
         }

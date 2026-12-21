@@ -4,10 +4,12 @@ import SwiftData
 struct ItemDetailView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(Router.self) private var router
+    @Environment(\.readinessStore) private var readiness
     @Query(sort: \Family.createdAt, order: .reverse) private var families: [Family]
     @Bindable var item: Item
     
     @State private var showDeleteConfirmation = false
+    @State private var showReadinessEditor = false
 
     private var currentFamily: Family? {
         CurrentFamilyResolver.currentFamily(from: families)
@@ -19,7 +21,10 @@ struct ItemDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 8) {
-                    StatusPill(text: expiryStatus.label, status: expiryStatus)
+                    StatusPill(
+                        text: router.design == .refreshed && expiryStatus == .safe ? "期限まで30日超" : expiryStatus.label,
+                        status: expiryStatus
+                    )
                     Text(item.name)
                         .font(.system(.title, design: .rounded, weight: .bold))
                         .foregroundStyle(AppTheme.ink)
@@ -96,6 +101,21 @@ struct ItemDetailView: View {
                 .cardSurface()
                 .riseIn(index: 3)
 
+                if router.design == .refreshed {
+                    Button {
+                        showReadinessEditor = true
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("内容量を確認").font(.headline)
+                            Text(readiness?.ledger?.measure(for: item.readinessIdentity)?.display ?? "不明")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .readinessCard()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(readiness?.ledger == nil)
+                }
+
                 HStack {
                     Button {
                         router.present(.editItem(item))
@@ -125,6 +145,9 @@ struct ItemDetailView: View {
         .appScreenBackground()
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showReadinessEditor) {
+            ReadinessVolumeEditor(item: item, initial: readiness?.ledger?.measure(for: item.readinessIdentity))
+        }
         .alert("この備蓄品を削除しますか？", isPresented: $showDeleteConfirmation) {
             Button("削除", role: .destructive) {
                 let deletedItemInfo = DeletedItemInfo(

@@ -15,13 +15,17 @@ enum AppTab: Hashable, CaseIterable {
     case home
     case stock
     case family
+    case shopping
     case settings
+
+    static let currentDesignTabs: [AppTab] = [.home, .stock, .family, .settings]
 
     var title: LocalizedStringKey {
         switch self {
         case .home: return "ホーム"
         case .stock: return "在庫"
         case .family: return "家族"
+        case .shopping: return "買うもの"
         case .settings: return "設定"
         }
     }
@@ -31,6 +35,7 @@ enum AppTab: Hashable, CaseIterable {
         case .home: return "house"
         case .stock: return "shippingbox"
         case .family: return "person.2"
+        case .shopping: return "list.bullet.rectangle"
         case .settings: return "gearshape"
         }
     }
@@ -45,6 +50,7 @@ final class Router {
     var homePath = NavigationPath()
     var stockPath = NavigationPath()
     var familyPath = NavigationPath()
+    var shoppingPath = NavigationPath()
     var settingsPath = NavigationPath()
     var presentedSheet: Sheet?
     /// 別シートの閉鎖完了を待ってから確実に次シートを提示するための保留スロット
@@ -63,6 +69,7 @@ final class Router {
             /// 収納場所。nil は未分類
             case bag(UUID?)
             case category(ItemCategory)
+            case expiryAttention
         }
 
         let target: Target
@@ -75,6 +82,10 @@ final class Router {
 
     func showStock(focusing category: ItemCategory) {
         showStock(target: .category(category))
+    }
+
+    func showExpiryAttention() {
+        showStock(target: .expiryAttention)
     }
 
     private func showStock(target: StockFocusRequest.Target) {
@@ -183,6 +194,7 @@ final class Router {
         case .home: return homePath
         case .stock: return stockPath
         case .family: return familyPath
+        case .shopping: return shoppingPath
         case .settings: return settingsPath
         }
     }
@@ -192,6 +204,7 @@ final class Router {
         case .home: homePath = newValue
         case .stock: stockPath = newValue
         case .family: familyPath = newValue
+        case .shopping: shoppingPath = newValue
         case .settings: settingsPath = newValue
         }
     }
@@ -206,7 +219,12 @@ final class Router {
         case .settings:
             select(.settings, resetPath: true)
         case .familySetup, .familySettings:
-            select(.family, resetPath: true)
+            if design == .refreshed {
+                if selectedTab != .settings { select(.settings, resetPath: true) }
+                settingsPath.append(destination)
+            } else {
+                select(.family, resetPath: true)
+            }
         case .notificationSettings:
             // 通知の設定は設定タブの「お知らせ」カードにまとめた
             select(.settings, resetPath: true)
@@ -216,20 +234,28 @@ final class Router {
     }
 
     func select(_ tab: AppTab, resetPath: Bool = false) {
-        selectedTab = tab
+        let visibleTab: AppTab
+        if (design == .refreshed && tab == .family) || (design != .refreshed && tab == .shopping) {
+            visibleTab = .settings
+        } else {
+            visibleTab = tab
+        }
+        selectedTab = visibleTab
         if resetPath {
-            setPath(NavigationPath(), for: tab)
+            setPath(NavigationPath(), for: visibleTab)
         }
     }
 
     /// Stay in settings after switching, with no destinations from the other layout.
     func switchDesign(to design: AppDesign) {
+        queuedSheetAfterDismiss = nil
         dismissSheet()
         self.design = design
         legacyPath = NavigationPath()
         homePath = NavigationPath()
         stockPath = NavigationPath()
         familyPath = NavigationPath()
+        shoppingPath = NavigationPath()
         settingsPath = NavigationPath()
         selectedTab = .settings
         isTabBarHidden = false

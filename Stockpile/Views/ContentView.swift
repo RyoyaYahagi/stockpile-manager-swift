@@ -79,6 +79,8 @@ struct ContentView: View {
     @State private var router = Router()
     @AppStorage(AppDesign.storageKey) private var design: AppDesign = .modern
     @State private var showLegacyGuide = false
+    @State private var showRefreshGuide = false
+    @State private var readiness = ReadinessStore()
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @Environment(LocalizationController.self) private var localizationController
@@ -130,6 +132,7 @@ struct ContentView: View {
             && !tutorial.isActive
             && !showInitialLanguageSelection
             && !showLegacyGuide
+            && !showRefreshGuide
             && premiumAccessManager.presentedPaywall == nil
             && !ScreenshotMode.isActive
     }
@@ -166,27 +169,30 @@ struct ContentView: View {
         return "\(fingerprint)#\(relaySnapshotAutoPushTrigger)#\(RelayPermissionStore.shared.consentEnabled)#\(RelayPermissionStore.shared.killSwitchEnabled)"
     }
 
-    var body: some View {
-        let refreshToken = localizationController.uiRefreshToken
-
+    // Separate the SwiftUI modifier chains so each resolves its own opaque view type.
+    private func launchContent(refreshToken: UUID) -> some View {
         Group {
-            if design == .legacy {
+            switch design {
+            case .legacy:
                 LegacyRootView()
-            } else {
-                MainTabView()
-                    .tint(AppTheme.accent)
+            case .modern:
+                MainTabView().tint(AppTheme.accent)
+            case .refreshed:
+                RefreshMainView()
             }
         }
         .id(refreshToken)
         .localizedRefresh()
         .environment(router)
         .environment(tutorial)
+        .environment(\.readinessStore, readiness)
         .premiumPaywallSheet()
         .sheet(item: $router.presentedSheet, onDismiss: {
             router.handleSheetDismissed()
         }) { sheet in
             sheetContent(for: sheet)
                 .environment(router)
+                .environment(\.readinessStore, readiness)
                 .id(refreshToken)
         }
         .task {
@@ -235,6 +241,7 @@ struct ContentView: View {
         .onChange(of: design) { _, newValue in
             tutorial.close()
             showLegacyGuide = false
+            showRefreshGuide = false
             router.switchDesign(to: newValue)
         }
         .onChange(of: tutorial.finishCount) { _, _ in
@@ -248,6 +255,10 @@ struct ContentView: View {
             guard !ScreenshotMode.isActive else { return }
             requestRescheduleForCurrentData()
         }
+    }
+
+    private func reactiveContent(refreshToken: UUID) -> some View {
+        launchContent(refreshToken: refreshToken)
         .task(id: snapshotAutoUploadTaskID) {
             guard !ScreenshotMode.isActive else { return }
             // デバウンス: 連続変更ではこのタスクが再起動され続けるため、
@@ -259,19 +270,7 @@ struct ContentView: View {
                 items: scoped.items, familyName: scoped.family?.name)
         }
         .task(id: relaySnapshotAutoPushTaskID) {
-            guard !ScreenshotMode.isActive else { return }
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
-            let family = currentFamily
-            let scopedItems = InventoryStore.scopedItems(items, family: family)
-            let scopedBags = InventoryStore.scopedBags(bags, family: family)
-            let scopedCategories = InventoryStore.scopedCustomCategories(customCategories, family: family)
-            _ = await RelaySnapshotPusher.shared.pushIfNeeded(
-                items: scopedItems,
-                bags: scopedBags,
-                categories: scopedCategories,
-                familyName: family?.name
-            )
+            await pushRelaySnapshotAfterDebounce()
         }
         .task(id: relayForegroundPollingKey) {
             guard isRelayForegroundPollingEnabled else { return }
@@ -350,6 +349,11 @@ struct ContentView: View {
             pendingSharedFamilyRefreshTask?.cancel()
             pendingSharedFamilyRefreshTask = nil
         }
+    }
+
+    var body: some View {
+        let refreshToken = localizationController.uiRefreshToken
+        reactiveContent(refreshToken: refreshToken)
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
                 if let cloudKitShareSuccessMessage {
@@ -397,8 +401,31 @@ struct ContentView: View {
                 showLegacyGuide = false
             }
         }
+        .sheet(isPresented: $showRefreshGuide) {
+            RefreshDesignGuide {
+                hasCompletedFirstLaunchTutorial = true
+                showRefreshGuide = false
+            }
+        }
     }
     
+    @MainActor
+    private func pushRelaySnapshotAfterDebounce() async {
+        guard !ScreenshotMode.isActive else { return }
+        try? await Task.sleep(for: .seconds(3))
+        guard !Task.isCancelled else { return }
+        let family = currentFamily
+        let scopedItems = InventoryStore.scopedItems(items, family: family)
+        let scopedBags = InventoryStore.scopedBags(bags, family: family)
+        let scopedCategories = InventoryStore.scopedCustomCategories(customCategories, family: family)
+        _ = await RelaySnapshotPusher.shared.pushIfNeeded(
+            items: scopedItems,
+            bags: scopedBags,
+            categories: scopedCategories,
+            familyName: family?.name
+        )
+    }
+
     @ViewBuilder
     private func sheetContent(for sheet: Router.Sheet) -> some View {
         switch sheet {
@@ -544,6 +571,11 @@ struct ContentView: View {
         if design == .legacy {
             router.dismissSheet()
             showLegacyGuide = true
+            return
+        }
+        if design == .refreshed {
+            router.dismissSheet()
+            showRefreshGuide = true
             return
         }
         // 実際の画面の上に案内を重ねるので、開いている画面を閉じてホームから始める

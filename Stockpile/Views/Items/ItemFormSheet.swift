@@ -18,6 +18,8 @@ struct ItemFormSheet: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
     @Environment(PremiumAccessManager.self) private var premiumAccessManager
+    @Environment(\.readinessStore) private var readiness
+    @AppStorage(AppDesign.storageKey) private var design: AppDesign = .modern
 
     let mode: Mode
 
@@ -40,6 +42,14 @@ struct ItemFormSheet: View {
     @State private var showAddBag = false
     @State private var isSaving = false
     @State private var autofillMessage: String?
+    @State private var measureDraft = ReadinessMeasureDraft()
+    @State private var initialMeasureDraft = ReadinessMeasureDraft()
+    @State private var loadedInitialMeasure = false
+    @State private var initialScope: ReadinessScope?
+    @State private var familyScopeChanged = false
+    @State private var noteExpanded = false
+    @State private var stockSaveError = false
+    @State private var contentSaveError = false
     @FocusState private var focusedField: Field?
 
     private enum Field {
@@ -91,6 +101,7 @@ struct ItemFormSheet: View {
 
     private var isValid: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && quantity > 0
+            && (design != .refreshed || measureDraft.valid)
     }
 
     private var currentFamily: Family? {
@@ -117,9 +128,15 @@ struct ItemFormSheet: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
 
+                    if design == .refreshed && isAddMode {
+                        refreshInputMethods
+                    }
                     nameField
                     categoryField
                     quantityAndExpiry
+                    if design == .refreshed {
+                        refreshMeasureEntry
+                    }
                     locationField
                 }
                 .padding(.horizontal, 20)
@@ -132,6 +149,20 @@ struct ItemFormSheet: View {
             .navigationTitle(mode.title)
             .navigationBarTitleDisplayMode(.inline)
             .localizedRefresh()
+            .onAppear { seedMeasureIfNeeded() }
+            .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+                Button("閉じる", role: .cancel) {}
+            }
+            .alert("対象の世帯が変わりました。入力は保存していません。", isPresented: $familyScopeChanged) {
+                Button("閉じる", role: .cancel) {}
+            } message: {
+                Text("元の世帯に戻すか、画面を開き直してください。")
+            }
+            .alert("在庫は保存しましたが、内容量は保存できませんでした。", isPresented: $contentSaveError) {
+                Button("閉じる") { dismiss() }
+            } message: {
+                Text("点検の内容量をもう一度確認してください。")
+            }
             .safeAreaInset(edge: .bottom) {
                 Button {
                     save()
@@ -187,10 +218,70 @@ struct ItemFormSheet: View {
                 BagFormSheet()
             }
         }
+        .interactiveDismissDisabled(design == .refreshed && isSaving)
         .premiumPaywallSheet()
     }
 
     // MARK: - Fields
+
+    @ViewBuilder
+    private var refreshInputMethods: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                barcodeMethod
+                expiryMethod
+                manualMethod
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                barcodeMethod
+                expiryMethod
+                manualMethod
+            }
+        }
+        .buttonStyle(.bordered)
+        .tint(RefreshPalette.accent)
+    }
+
+    private var barcodeMethod: some View {
+        Button { showBarcodeScanner = true } label: { Label("バーコード", systemImage: "barcode.viewfinder") }
+    }
+
+    private var expiryMethod: some View {
+        Button { openOCRCamera() } label: { Label("賞味期限を撮影", systemImage: "camera") }
+    }
+
+    private var manualMethod: some View {
+        Button { focusedField = .name } label: { Label("手入力", systemImage: "pencil") }
+    }
+
+    @ViewBuilder
+    private var refreshMeasureEntry: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            fieldLabel("内容量（1点あたり・任意）")
+            if readiness?.ledger != nil {
+                ReadinessMeasureFields(draft: $measureDraft, hint: ReadinessLabelHints().capacityHint(label: name))
+                if case .edit = mode {
+                    Text("品名やJAN、ジャンルが変わった場合は、内容量も改めて確認してください。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("点検データを読み込めません。内容量は編集せず、在庫だけ保存できます。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .readinessCard()
+    }
+
+    private func seedMeasureIfNeeded() {
+        guard design == .refreshed, !loadedInitialMeasure else { return }
+        loadedInitialMeasure = true
+        initialScope = ReadinessScope(familyID: currentFamily?.id)
+        if case .edit(let item) = mode {
+            measureDraft = ReadinessMeasureDraft(readiness?.ledger?.measure(for: item.readinessIdentity))
+            initialMeasureDraft = measureDraft
+        }
+        noteExpanded = !locationNote.isEmpty
+    }
 
     private var nameField: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -211,7 +302,7 @@ struct ItemFormSheet: View {
                         )
                     }
 
-                if isAddMode {
+                if isAddMode && design != .refreshed {
                     Button {
                         showBarcodeScanner = true
                     } label: {
@@ -311,8 +402,10 @@ struct ItemFormSheet: View {
             }
 
             FlowChips {
-                ChoiceChip(title: "撮影して読み取る", systemImage: "camera", isSelected: false) {
-                    openOCRCamera()
+                if design != .refreshed || !isAddMode {
+                    ChoiceChip(title: "撮影して読み取る", systemImage: "camera", isSelected: false) {
+                        openOCRCamera()
+                    }
                 }
                 ChoiceChip(title: "期限なし", systemImage: nil, isSelected: !hasExpiry) {
                     withAnimation(AppTheme.popAnimation) { hasExpiry.toggle() }
@@ -344,13 +437,18 @@ struct ItemFormSheet: View {
                 }
             }
 
-            TextField("場所メモ", text: $locationNote, axis: .vertical)
-                .lineLimit(2...4)
-                .focused($focusedField, equals: .note)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
-                .background(inputBackground)
-                .padding(.top, 4)
+            if design == .refreshed && !noteExpanded {
+                Button("メモを追加") { noteExpanded = true }
+                    .buttonStyle(.borderless)
+            } else {
+                TextField("場所メモ", text: $locationNote, axis: .vertical)
+                    .lineLimit(2...4)
+                    .focused($focusedField, equals: .note)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .background(inputBackground)
+                    .padding(.top, 4)
+            }
         }
     }
 
@@ -397,12 +495,18 @@ struct ItemFormSheet: View {
         let trimmedNote = locationNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedJANCode = janCode?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedJANCode = (trimmedJANCode?.isEmpty == false) ? trimmedJANCode : nil
-        guard !trimmedName.isEmpty, quantity > 0 else { return }
+        guard !trimmedName.isEmpty, isValid else { return }
+        if design == .refreshed && initialScope != ReadinessScope(familyID: currentFamily?.id) {
+            familyScopeChanged = true
+            return
+        }
 
         isSaving = true
 
         let selectedBag = scopedBags.first { $0.id == selectedBagId }
         let family = currentFamily
+        let savedItem: Item
+        let previousIdentity: ReadinessItemIdentity?
 
         switch mode {
         case .add:
@@ -423,8 +527,12 @@ struct ItemFormSheet: View {
             newItem.bag = selectedBag
             newItem.family = family
             modelContext.insert(newItem)
+            savedItem = newItem
+            previousIdentity = nil
 
         case .edit(let item):
+            savedItem = item
+            previousIdentity = item.readinessIdentity
             item.name = trimmedName
             item.janCode = normalizedJANCode
             item.quantity = quantity
@@ -443,11 +551,31 @@ struct ItemFormSheet: View {
         do {
             try modelContext.save()
         } catch {
+            if design == .refreshed {
+                if isAddMode { modelContext.delete(savedItem) }
+                stockSaveError = true
+            }
             isSaving = false
             #if DEBUG
             print("ローカル保存に失敗: \(error)")
             #endif
             return
+        }
+
+        var readinessWasSaved = true
+        if design == .refreshed, let readiness, readiness.ledger != nil {
+            let identity = savedItem.readinessIdentity
+            let identityChanged = previousIdentity.map { $0 != identity } ?? false
+            if measureDraft != initialMeasureDraft || (identityChanged && !initialMeasureDraft.empty) {
+                readinessWasSaved = readiness.edit { ledger in
+                    if let previousIdentity, identityChanged {
+                        guard ledger.setMeasure(nil, for: previousIdentity) else { return false }
+                    }
+                    // Old confirmation remains valid only for the old identity, never for a new item.
+                    if identityChanged && measureDraft == initialMeasureDraft { return true }
+                    return ledger.setMeasure(measureDraft.result, for: identity)
+                }
+            }
         }
 
         NotificationManager.shared.requestReschedule(using: modelContext)
@@ -464,7 +592,11 @@ struct ItemFormSheet: View {
             }
         }
 
-        dismiss()
+        if readinessWasSaved {
+            dismiss()
+        } else {
+            contentSaveError = true
+        }
     }
 
     private var ocrQuotaText: String? {
