@@ -123,6 +123,102 @@ import Foundation
         check(ledger.shopping(in: scope).map(\.id) == ["water", "portableToilet"], "only explicit absent creates one shopping item")
         check(ledger.answer(.portableToilet, in: another) == .unknown, "answers isolated by scope")
 
+        let overlapping = source(copied, date: nil)
+        let reasons = water([source(date: nil), overlapping])
+        check(reasons.unknownCount == 2 && reasons.count(for: .volume) == 1
+              && reasons.count(for: .expiry) == 2, "reason totals can overlap without double-counting records")
+        check(reasons.questions.first(where: { $0.id == copied.id })?.reasons == [.volume, .expiry],
+              "identified row exposes both fields that need input")
+        check(water([source(quantity: -3, date: nil)]).questions.first?.reasons == [.quantity],
+              "negative quantity is marked for correction without inventing an expiry requirement")
+        check(water([source(), source()]).questions.first?.reasons == [.duplicate],
+              "duplicate ID is an actionable question, not a counted item")
+        check(water([source(quantity: 30), overlapping]).status == .unknown
+              && water([source(quantity: 30), overlapping]).confirmedML == 60_000,
+              "even an above-guide partial amount with unresolved rows stays unknown")
+        check(water([source(quantity: 30), overlapping]).gapML == nil,
+              "an incomplete result cannot add a numeric shopping gap")
+        check(water([source(quantity: 0, date: nil)]).questions.isEmpty,
+              "a confirmed zero quantity does not require an expiry")
+        check(water([source(moved), source(active: false)]).questions.isEmpty,
+              "out-of-scope and deleted rows produce no questions")
+
+        let excluded = ReadinessItemIdentity(id: UUID(), familyID: nil, createdAt: time,
+                                             name: "架空 お茶", janCode: nil, category: "waterDrink")
+        var withExcluded = ledger
+        check(withExcluded.setMeasure(.init(amount: 500, unit: .milliliters, drinkingWater: false),
+                                      for: excluded), "explicit non-drinking-water evidence is accepted")
+        let exclusion = withExcluded.waterResult(in: scope, inputs: [source(excluded, date: nil)], on: time, calendar: cal)
+        check(exclusion.questions.isEmpty && exclusion.confirmedML == nil && exclusion.status == .unknown,
+              "a deliberately excluded beverage is neither water nor evidence of absence")
+
+        func link(_ category: ReadinessLinkCategory, id: UUID = UUID(), household: UUID? = nil,
+                  active: Bool = true) -> ReadinessLinkInput {
+            .init(id: id, familyID: household, category: category, isActive: active)
+        }
+        let staples = link(.staples)
+        let side = link(.sideDishes)
+        let hygienic = link(.hygiene)
+        let powered = link(.powerAndLight)
+        let medication = link(.medicine)
+        let unknown = link(.unassigned)
+        let beverage = link(.drinks)
+        let foreign = link(.staples, household: another.familyID)
+        let deleted = link(.sideDishes, active: false)
+        let repeated = link(.staples)
+        let snapshot = [staples, side, hygienic, powered, medication, unknown, beverage,
+                        foreign, deleted, repeated, link(.sideDishes, id: repeated.id)]
+        let savedBeforeLinks = ledger
+        let links = ReadinessAssortmentLinks(in: scope, inputs: snapshot)
+        check(links.linkedIDs(for: .staples) == [staples.id], "only one distinct scoped staple automatically linked")
+        check(links.linkedIDs(for: .preservedFood) == [side.id], "exact side-dish genre can link without an answer")
+        check(links.linkedIDs(for: .paper).isEmpty && links.linkedIDs(for: .portableToilet).isEmpty,
+              "hygiene cannot prove paper or a toilet")
+        check(links.possibleIDs(for: .paper) == [hygienic.id]
+              && links.possibleIDs(for: .portableToilet) == [hygienic.id],
+              "broad hygiene remains an actionable candidate")
+        check(links.linkedIDs(for: .light).isEmpty && links.possibleIDs(for: .light) == [powered.id],
+              "batteries and power devices cannot prove a flashlight")
+        check(links.linkedIDs(for: .firstAid).isEmpty && links.possibleIDs(for: .firstAid) == [medication.id],
+              "medicine alone does not prove a first-aid kit")
+        check(links.linkedIDs(for: .householdWater).isEmpty && !links.unlinkedIDs.contains(beverage.id),
+              "drinks are reviewed separately and never counted as household water")
+        check(Set(links.unlinkedIDs) == Set([hygienic.id, powered.id, medication.id, unknown.id, repeated.id]),
+              "ambiguous, unsaved and duplicated categories stay reachable without automatic assignment")
+        check(links.possibleIDs(for: .staples) == [repeated.id]
+              && links.possibleIDs(for: .preservedFood) == [repeated.id],
+              "duplicate conflicting links remain review candidates, not evidence")
+        check(!links.unlinkedIDs.contains(foreign.id) && !links.unlinkedIDs.contains(deleted.id),
+              "another household and inactive rows are excluded from linkage and review")
+        check(ReadinessAssortmentLinks(in: another, inputs: snapshot).linkedIDs(for: .staples) == [foreign.id],
+              "both households can see their own linked stock without overwriting the other")
+        check(ledger == savedBeforeLinks && ledger.answer(.staples, in: scope) == .unknown,
+              "links do not save a present or absent answer and never add shopping")
+        var manual = ledger
+        manual.answer(.staples, with: .absent, in: scope, on: time)
+        let priorManual = manual
+        _ = ReadinessAssortmentLinks(in: scope, inputs: snapshot)
+        check(manual == priorManual && manual.answer(.staples, in: scope) == .absent,
+              "a contradictory manual answer remains in the ledger for the person to resolve")
+
+        let sampleDate = Date(timeIntervalSince1970: 1_766_000_000)
+        let future = sampleDate.addingTimeInterval(86_400 * 21)
+        var sample = ReadinessLedger()
+        check(sample.setPlan(.init(adults: 2, days: 7), in: scope), "synthetic household target has a valid plan")
+        let sampleInputs = (0..<13).map { i -> ReadinessWaterInput in
+            let item = ReadinessItemIdentity(id: UUID(), familyID: nil, createdAt: sampleDate,
+                                             name: "架空の水 \(i + 1)", janCode: nil, category: "waterDrink")
+            if i >= 11 {
+                _ = sample.setMeasure(.init(amount: 2_000, unit: .milliliters, drinkingWater: true), for: item)
+            }
+            return source(item, quantity: 2, date: i >= 8 ? nil : future)
+        }
+        let sampleResult = sample.waterResult(in: scope, inputs: sampleInputs, on: sampleDate, calendar: cal)
+        check(sampleResult.status == .unknown && sampleResult.unknownCount == 13 && sampleResult.guideML == 42_000,
+              "the 42 L / 13 unresolved synthetic scenario stays unknown")
+        check(sampleResult.count(for: .volume) == 11 && sampleResult.count(for: .expiry) == 5,
+              "the same 13 rows explain 11 missing sizes and five missing dates")
+
         let stockKey = "fixture.historical.inventory"
         let rawStock = Data(#"[{"id":"fixture-only","quantity":3,"category":"waterDrink","deletedAt":null}]"#.utf8)
         defaults.set(rawStock, forKey: stockKey)

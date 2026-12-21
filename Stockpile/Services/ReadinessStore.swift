@@ -45,6 +45,25 @@ extension Item {
         .init(identity: readinessIdentity, mayBeWater: resolvedCategory == .waterDrink,
               quantity: quantity, expiry: expiryDate, isActive: isActive)
     }
+    var readinessLinkInput: ReadinessLinkInput {
+        let link: ReadinessLinkCategory
+        // Only an explicitly stored, built-in category can be linked automatically.
+        // Do not promote a name guess or an unrelated custom category to a checklist answer.
+        if customCategoryId != nil {
+            link = .unassigned
+        } else {
+            switch category.flatMap(ItemCategory.init(rawValue:)) {
+            case .some(.stapleFood): link = .staples
+            case .some(.sideDish): link = .sideDishes
+            case .some(.hygiene): link = .hygiene
+            case .some(.medicine): link = .medicine
+            case .some(.powerLight): link = .powerAndLight
+            case .some(.waterDrink): link = .drinks
+            case .some(.snackSupplement), .some(.other), .none: link = .unassigned
+            }
+        }
+        return .init(id: id, familyID: family?.id, category: link, isActive: isActive)
+    }
 }
 
 extension ReadinessMeasure {
