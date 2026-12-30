@@ -1,4 +1,5 @@
 import XCTest
+import SwiftData
 @testable import Stockpile
 
 final class InventoryStoreTests: XCTestCase {
@@ -98,6 +99,122 @@ final class InventoryStoreTests: XCTestCase {
         InventoryStore.useOne(of: target)
 
         XCTAssertEqual(target.quantity, 0)
+    }
+
+    @MainActor
+    func testInjectedSaveFailureRollsBackAndRetryConsumesExactlyOne() throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: Item.self, Bag.self, Family.self, User.self, configurations: config)
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        let original = Item(name: "試験用", quantity: 2)
+        let originalTimestamp = original.syncTimestamp
+        context.insert(original)
+        try context.save()
+
+        struct SimulatedDiskFailure: Error {}
+        XCTAssertFalse(InventoryStore.commit(context, save: { _ in throw SimulatedDiskFailure() }) {
+            InventoryStore.useOne(of: original)
+        })
+        XCTAssertEqual(original.quantity, 2)
+        XCTAssertEqual(original.syncTimestamp, originalTimestamp)
+        XCTAssertFalse(context.hasChanges)
+        let priorReadback = try ModelContext(container).fetch(FetchDescriptor<Item>())
+        XCTAssertEqual(priorReadback.first?.quantity, 2)
+
+        XCTAssertTrue(InventoryStore.commit(context) { InventoryStore.useOne(of: original) })
+        let afterReadback = try ModelContext(container).fetch(FetchDescriptor<Item>())
+        XCTAssertEqual(afterReadback.first?.quantity, 1)
+    }
+
+    @MainActor
+    func testStockUndoKeepsConfirmedWaterAndOriginalFamilyBagAndCustomCategory() throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: Item.self, Bag.self, Family.self, User.self,
+                                           CloudKitDeletionMarker.self, NotificationSettings.self,
+                                           CustomCategory.self, configurations: config)
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        let family = Family(name: "元の世帯")
+        let other = Family(name: "別の世帯")
+        let bag = Bag(name: "元の収納")
+        bag.family = family
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let original = Item(name: "確認済み飲料水", quantity: 3, expiryDate: now.addingTimeInterval(86_400),
+                            category: "waterDrink", customCategoryId: UUID())
+        original.createdAt = now.addingTimeInterval(-200)
+        original.bag = bag
+        original.family = family
+        context.insert(family)
+        context.insert(other)
+        context.insert(bag)
+        context.insert(original)
+        try context.save()
+        let identity = original.readinessIdentity
+        let customCategoryID = original.customCategoryId
+        let scope = ReadinessScope(familyID: family.id)
+        var ledger = ReadinessLedger()
+        XCTAssertTrue(ledger.setPlan(.init(adults: 1, days: 3), in: scope))
+        XCTAssertTrue(ledger.setMeasure(.init(amount: 500, unit: .milliliters, drinkingWater: true), for: identity))
+
+        let snapshots = try XCTUnwrap(InventoryStore.deleteItems([original], in: context, family: family))
+        XCTAssertTrue(try context.fetch(FetchDescriptor<Item>()).isEmpty)
+        other.markAsCurrent()
+        try context.save()
+        XCTAssertTrue(InventoryStore.undoDeletion(snapshots, in: context))
+        let restored = try XCTUnwrap(context.fetch(FetchDescriptor<Item>()).first)
+        XCTAssertEqual(restored.readinessIdentity, identity)
+        XCTAssertEqual(restored.customCategoryId, customCategoryID)
+        XCTAssertEqual(restored.bag?.id, bag.id)
+        XCTAssertEqual(restored.family?.id, family.id)
+        XCTAssertEqual(ledger.waterResult(in: scope, inputs: [restored.readinessWaterInput], on: now).confirmedML, 1_500)
+    }
+
+    func testExpiryDraftRequiresConfirmationForCalendarAndOCR() {
+        var new = ItemExpiryDraft()
+        let scan = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(new.confirmedDate)
+        new.propose()
+        XCTAssertNil(new.confirmedDate)
+        new.propose(scan)
+        XCTAssertTrue(new.isChoosing)
+        XCTAssertNil(new.confirmedDate)
+        new.confirm()
+        XCTAssertFalse(new.isChoosing)
+        XCTAssertEqual(new.confirmedDate, scan)
+
+        var edit = ItemExpiryDraft(existingDate: scan)
+        edit.propose(scan.addingTimeInterval(86_400))
+        edit.cancelChoice()
+        XCTAssertEqual(edit.confirmedDate, scan)
+        edit.clear()
+        XCTAssertNil(edit.confirmedDate)
+        XCTAssertEqual(Item(name: "試験用", expiryDate: new.confirmedDate).expiryDate, scan)
+    }
+
+    func testDatedCountExcludesUnsetExpiryAndNeverRepresentsVolume() {
+        let unset = item("期限未設定", daysFromNow: nil)
+        let dated = item("期限は90日後", daysFromNow: 90)
+        let counters = InventoryStore.readiness(of: [unset, dated])
+        XCTAssertEqual(counters.readyCount, 2) // Historical metric is not the displayed count.
+        XCTAssertEqual(counters.datedReadyCount, 1)
+
+        let now = Date()
+        let items = InventoryStore.essentialCategories.map {
+            Item(name: $0.rawValue, quantity: 1, expiryDate: now.addingTimeInterval(90 * 86_400),
+                 category: $0.rawValue)
+        }
+        let water = items.first { $0.category == ItemCategory.waterDrink.rawValue }!
+        let scope = ReadinessScope(familyID: nil)
+        var ledger = ReadinessLedger()
+        XCTAssertTrue(ledger.setPlan(.init(adults: 1, days: 3), in: scope))
+        XCTAssertTrue(ledger.setMeasure(.init(amount: 500, unit: .milliliters, drinkingWater: true),
+                                        for: water.readinessIdentity))
+        XCTAssertEqual(InventoryStore.readiness(of: items).percent, 100)
+        let result = ledger.waterResult(in: scope, inputs: items.map(\.readinessWaterInput), on: now)
+        XCTAssertEqual(result.confirmedML, 500)
+        XCTAssertEqual(result.guideML, 9_000)
+        XCTAssertEqual(result.status, .belowGuide)
     }
 
     func testRedesignKeysExistForSupportedInAppLanguages() throws {

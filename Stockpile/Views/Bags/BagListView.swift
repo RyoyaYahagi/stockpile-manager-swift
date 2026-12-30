@@ -12,6 +12,7 @@ struct BagListView: View {
     @Query(sort: \Family.createdAt, order: .reverse) private var families: [Family]
     
     @State private var showAddSheet = false
+    @State private var stockSaveError = false
     @State private var deletedBagInfo: DeletedBagInfo?
     @State private var showUndoSnackbar = false
     @State private var undoWorkItem: DispatchWorkItem?
@@ -72,6 +73,9 @@ struct BagListView: View {
                 }
             }
         }
+        .alert("変更を保存できませんでした。もう一度お試しください。", isPresented: $stockSaveError) {
+            Button("閉じる", role: .cancel) {}
+        }
         .sheet(isPresented: $showAddSheet) {
             BagFormSheet()
         }
@@ -94,24 +98,14 @@ struct BagListView: View {
     }
     
     private func deleteBag(_ bag: Bag) {
-        // Undo用に情報を保存
-        deletedBagInfo = DeletedBagInfo(id: bag.id, name: bag.name, itemIDs: bag.resolvedItems.map(\.id))
-
-        do {
-            let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-            try sharingService.deleteBagLocally(bag, in: currentFamily)
-        } catch {
-            #if DEBUG
-            print("ローカル削除に失敗: \(error)")
-            #endif
+        guard let info = InventoryStore.deleteBag(bag, in: modelContext, family: currentFamily) else {
+            stockSaveError = true
             return
         }
-        persistAndSyncFamilyIfPossible()
-        
-        // スナックバーを表示
+        deletedBagInfo = info
         showUndoSnackbarWithTimeout()
     }
-    
+
     private func showUndoSnackbarWithTimeout() {
         undoWorkItem?.cancel()
         
@@ -127,62 +121,21 @@ struct BagListView: View {
     }
     
     private func undoDelete(_ info: DeletedBagInfo) {
-        let newBag = Bag(name: info.name)
-        newBag.id = info.id
-        newBag.markUpdated()
-        newBag.family = currentFamily
-        modelContext.insert(newBag)
-
-        for item in items where info.itemIDs.contains(item.id) {
-            item.bag = newBag
-            item.markUpdated()
+        guard InventoryStore.undoBagDeletion(info, in: modelContext) else {
+            undoWorkItem?.cancel()
+            stockSaveError = true
+            return
         }
-
-        if let family = currentFamily {
-            do {
-                let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                try sharingService.removeDeletionMarkerIfNeeded(forBagID: info.id, family: family)
-            } catch {
-                #if DEBUG
-                print("削除マーカーの取り消しに失敗: \(error)")
-                #endif
-            }
-        }
-        persistAndSyncFamilyIfPossible()
         dismissUndoSnackbar()
     }
-    
+
     private func dismissUndoSnackbar() {
         undoWorkItem?.cancel()
         undoWorkItem = nil
         withAnimation {
             showUndoSnackbar = false
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            deletedBagInfo = nil
-        }
-    }
-
-    private func persistAndSyncFamilyIfPossible() {
-        do {
-            try modelContext.save()
-        } catch {
-            #if DEBUG
-            print("ローカル保存に失敗: \(error)")
-            #endif
-        }
-
-        guard let family = currentFamily else { return }
-        Task {
-            do {
-                let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                try await sharingService.syncFamilyDataToCloudKit(for: family)
-            } catch {
-                #if DEBUG
-                print("CloudKit同期に失敗: \(error)")
-                #endif
-            }
-        }
+        deletedBagInfo = nil
     }
 
     private func presentAddBagFlow() {
@@ -236,6 +189,7 @@ struct BagFormSheet: View {
     
     @State private var name = ""
     @State private var isSaving = false
+    @State private var stockSaveError = false
     
     private var isValid: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -275,6 +229,9 @@ struct BagFormSheet: View {
             .navigationTitle("収納場所を追加")
             .navigationBarTitleDisplayMode(.inline)
             .localizedRefresh()
+            .alert("変更を保存できませんでした。もう一度お試しください。", isPresented: $stockSaveError) {
+                Button("閉じる", role: .cancel) {}
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") {
@@ -315,32 +272,15 @@ struct BagFormSheet: View {
 
         isSaving = true
 
-        let bag = Bag(name: trimmedName)
         let family = currentFamily
-        bag.family = family
-        modelContext.insert(bag)
-
-        do {
-            try modelContext.save()
-        } catch {
+        guard InventoryStore.change(modelContext, family: family, needsNotificationReschedule: false, changing: {
+            let bag = Bag(name: trimmedName)
+            bag.family = try InventoryStore.familyForAddingBag(in: modelContext, selectedFamily: family)
+            modelContext.insert(bag)
+        }) else {
             isSaving = false
-            #if DEBUG
-            print("ローカル保存に失敗: \(error)")
-            #endif
+            stockSaveError = true
             return
-        }
-
-        if let family {
-            Task {
-                do {
-                    let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                    try await sharingService.syncFamilyDataToCloudKit(for: family)
-                } catch {
-                    #if DEBUG
-                    print("CloudKit同期に失敗: \(error)")
-                    #endif
-                }
-            }
         }
 
         dismiss()
@@ -348,12 +288,6 @@ struct BagFormSheet: View {
 }
 
 // MARK: - Undo Snackbar
-
-struct DeletedBagInfo {
-    let id: UUID
-    let name: String
-    let itemIDs: [UUID]
-}
 
 struct BagUndoSnackbar: View {
     let message: String

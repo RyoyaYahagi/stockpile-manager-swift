@@ -153,7 +153,7 @@ private struct CoachStep {
         [
             CoachStep(
                 title: "家の備えを、ひと目で",
-                message: "食べ物や日用品を登録すると、期限が近いものを教えてくれます。ホームでは備えの「安心度」が分かります。",
+                message: "食べ物や日用品を登録すると、期限が近いものを教えてくれます。ホームでは登録した備蓄の期限と品ぞろえを確認できます。",
                 primaryTitle: "使い方を見る",
                 hint: nil,
                 tab: .home,

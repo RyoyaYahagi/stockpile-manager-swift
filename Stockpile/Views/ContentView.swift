@@ -102,12 +102,16 @@ struct ContentView: View {
     @State private var showInitialLanguageSelection = false
     @State private var tutorial = TutorialCoordinator()
     @State private var cloudKitShareSuccessMessage: String?
+    @State private var cloudKitShareWarning = false
     @State private var cloudKitShareSuccessToken = UUID()
     @State private var pendingSharedFamilyRefreshTask: Task<Void, Never>?
     @State private var snapshotAutoUploadTrigger = 0
     @State private var relaySnapshotAutoPushTrigger = 0
     @State private var showScreenshotAddItemFullScreen = false
     @State private var signatureCache = ContentViewSignatureCache()
+    @State private var pendingInventoryUndo: [DeletedItemInfo] = []
+    @State private var inventoryUndoToken = UUID()
+    @State private var inventoryUndoFailed = false
     
     private var currentFamily: Family? {
         CurrentFamilyResolver.currentFamily(from: families)
@@ -149,10 +153,11 @@ struct ContentView: View {
 
     private var snapshotAutoUploadTaskID: String {
         // 無効時に不要なフィンガープリント計算を避けるためショートサーキットする
-        guard SnapshotLinkSettings.isEnabled else { return "disabled" }
+        let permissions = RelayPermissionStore.shared
+        guard !permissions.killSwitchEnabled, SnapshotLinkSettings.isEnabled else { return "disabled" }
         let scoped = SnapshotLinkScope.resolved(items: items, families: families)
         let fingerprint = signatureCache.snapshotFingerprint(items: scoped.items, family: scoped.family)
-        return "\(fingerprint)#\(snapshotAutoUploadTrigger)"
+        return "\(fingerprint)#\(snapshotAutoUploadTrigger)#\(permissions.legacySendGeneration)"
     }
 
     private var relaySnapshotAutoPushTaskID: String {
@@ -260,14 +265,14 @@ struct ContentView: View {
     private func reactiveContent(refreshToken: UUID) -> some View {
         launchContent(refreshToken: refreshToken)
         .task(id: snapshotAutoUploadTaskID) {
-            guard !ScreenshotMode.isActive else { return }
+            guard !ScreenshotMode.isActive, let permit = LegacySnapshotSendGate.begin() else { return }
             // デバウンス: 連続変更ではこのタスクが再起動され続けるため、
             // 変更が落ち着いてから1回だけ送信される
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
             let scoped = SnapshotLinkScope.resolved(items: items, families: families)
             _ = await SnapshotAutoUploader.uploadIfNeeded(
-                items: scoped.items, familyName: scoped.family?.name)
+                items: scoped.items, familyName: scoped.family?.name, permit: permit)
         }
         .task(id: relaySnapshotAutoPushTaskID) {
             await pushRelaySnapshotAfterDebounce()
@@ -340,6 +345,12 @@ struct ContentView: View {
                 await refreshCloudKitSharedFamilies()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .didFailInventoryCloudSync)) { _ in
+            showCloudKitShareSuccess(
+                L10n.string("この端末には保存しましたが、iCloud共有への反映を確認できませんでした。"),
+                warning: true
+            )
+        }
         .onReceive(NotificationCenter.default.publisher(for: .didDetectCloudKitConflict)) { _ in
             showCloudKitShareSuccess(
                 L10n.string("別の端末で同じデータが更新されたため、最新状態を再同期しています。")
@@ -351,14 +362,66 @@ struct ContentView: View {
         }
     }
 
+    private var inventoryUndoMessage: String {
+        if inventoryUndoFailed {
+            return L10n.string("削除を取り消せませんでした。もう一度お試しください。")
+        }
+        if pendingInventoryUndo.count == 1, let item = pendingInventoryUndo.first {
+            return L10n.format("「%@」を削除しました", item.name)
+        }
+        return L10n.format("%@件の備蓄品を削除しました", String(pendingInventoryUndo.count))
+    }
+
+    private func finishInventoryUndo() {
+        guard InventoryStore.undoDeletion(pendingInventoryUndo, in: modelContext) else {
+            inventoryUndoFailed = true
+            inventoryUndoToken = UUID()
+            return
+        }
+        pendingInventoryUndo = []
+    }
+
+    private func contentWithInventoryUndo(refreshToken: UUID) -> some View {
+        reactiveContent(refreshToken: refreshToken)
+            .onReceive(NotificationCenter.default.publisher(for: .didDeleteItems)) { notification in
+                guard let snapshots = notification.object as? [DeletedItemInfo], !snapshots.isEmpty else { return }
+                pendingInventoryUndo = snapshots
+                inventoryUndoFailed = false
+                inventoryUndoToken = UUID()
+            }
+            .overlay(alignment: .bottom) {
+                if !pendingInventoryUndo.isEmpty {
+                    Group {
+                        if design == .legacy {
+                            LegacyUndoSnackbar(message: inventoryUndoMessage, onUndo: finishInventoryUndo,
+                                               onDismiss: { pendingInventoryUndo = [] })
+                        } else {
+                            UndoSnackbar(message: inventoryUndoMessage, onUndo: finishInventoryUndo,
+                                         onDismiss: { pendingInventoryUndo = [] })
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, design == .legacy ? 80 : 100)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .task(id: inventoryUndoToken) {
+                guard !pendingInventoryUndo.isEmpty, !inventoryUndoFailed else { return }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard !Task.isCancelled else { return }
+                pendingInventoryUndo = []
+            }
+    }
+
     var body: some View {
         let refreshToken = localizationController.uiRefreshToken
-        reactiveContent(refreshToken: refreshToken)
+        contentWithInventoryUndo(refreshToken: refreshToken)
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
                 if let cloudKitShareSuccessMessage {
                     CloudKitShareSuccessBanner(
                         message: cloudKitShareSuccessMessage,
+                        warning: cloudKitShareWarning,
                         onDismiss: dismissCloudKitShareSuccessBanner
                     )
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -380,7 +443,8 @@ struct ContentView: View {
         }
         .task(id: cloudKitShareSuccessToken) {
             guard cloudKitShareSuccessMessage != nil else { return }
-            try? await Task.sleep(for: .seconds(3))
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard !Task.isCancelled else { return }
             dismissCloudKitShareSuccessBanner()
         }
         .fullScreenCover(isPresented: $showScreenshotAddItemFullScreen) {
@@ -792,8 +856,9 @@ struct ContentView: View {
         #endif
     }
 
-    private func showCloudKitShareSuccess(_ message: String) {
+    private func showCloudKitShareSuccess(_ message: String, warning: Bool = false) {
         withAnimation {
+            cloudKitShareWarning = warning
             cloudKitShareSuccessMessage = message
             cloudKitShareSuccessToken = UUID()
         }
@@ -850,13 +915,14 @@ struct ContentView: View {
 
 private struct CloudKitShareSuccessBanner: View {
     let message: String
+    var warning = false
     let onDismiss: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
+            Image(systemName: warning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .font(.title3)
-                .foregroundStyle(AppTheme.accent)
+                .foregroundStyle(warning ? AppTheme.color(for: .imminent) : AppTheme.accent)
             Text(message)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AppTheme.ink)
@@ -871,7 +937,7 @@ private struct CloudKitShareSuccessBanner: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(PressableButtonStyle(scale: 0.9))
-            .accessibilityLabel("共有完了メッセージを閉じる")
+            .accessibilityLabel("共有状態のメッセージを閉じる")
         }
         .padding(.leading, 16)
         .padding(.trailing, 4)

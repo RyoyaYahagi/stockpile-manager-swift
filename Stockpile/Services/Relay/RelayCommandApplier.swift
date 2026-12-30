@@ -96,6 +96,12 @@ final class RelayCommandApplier {
             return finalize(result, key: idempotencyKey, payloadHash: payloadHash, at: now)
         }
 
+        // The stock context must not contain another operation's uncommitted edits.
+        // This makes rollback at the end safe even when a handler mutates more than one row.
+        guard !modelContext.hasChanges else {
+            return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
+        }
+
         // 3. 操作種別ディスパッチ（全10操作）
         let result: RelayCommandResult
         switch envelope.type {
@@ -130,6 +136,9 @@ final class RelayCommandApplier {
             )
         }
 
+        if result.status != .applied, modelContext.hasChanges {
+            modelContext.rollback()
+        }
         // 4. 確定結果を冪等ストアへ記録して返却
         return finalize(result, key: idempotencyKey, payloadHash: payloadHash, at: now)
     }

@@ -1,5 +1,6 @@
 import XCTest
 import SwiftUI
+import SwiftData
 @testable import Stockpile
 
 final class AppLocalizationTests: XCTestCase {
@@ -13,7 +14,7 @@ final class AppLocalizationTests: XCTestCase {
     func testCoachMarkKeysExistForSupportedInAppLanguages() throws {
         let keys = [
             "家の備えを、ひと目で",
-            "食べ物や日用品を登録すると、期限が近いものを教えてくれます。ホームでは備えの「安心度」が分かります。",
+            "食べ物や日用品を登録すると、期限が近いものを教えてくれます。ホームでは登録した備蓄の期限と品ぞろえを確認できます。",
             "使い方を見る",
             "右下の ＋ で追加します",
             "＋ を押すと、バーコード、賞味期限の撮影、手入力から追加方法を選べます。",
@@ -79,9 +80,22 @@ final class BackupImportValidatorTests: XCTestCase {
         XCTAssertEqual(try BackupImportValidator.decodeAndValidate(data).count, 1)
     }
 
-    func testRejectsInvalidQuantityBeforeImport() {
-        let data = Data("[{\"name\":\"Water\",\"quantity\":0}]".utf8)
-        XCTAssertThrowsError(try BackupImportValidator.decodeAndValidate(data))
+    func testAcceptsZeroButRejectsOutOfRangeQuantities() throws {
+        let zero = Data("[{\"name\":\"Water\",\"quantity\":0}]".utf8)
+        XCTAssertEqual(try BackupImportValidator.decodeAndValidate(zero).first?.quantity, 0)
+        for value in [-1, 1_000_000] {
+            let data = Data("[{\"name\":\"Water\",\"quantity\":\(value)}]".utf8)
+            XCTAssertThrowsError(try BackupImportValidator.decodeAndValidate(data))
+        }
+    }
+
+    func testVersionedMissingQuantityDoesNotBecomeOne() throws {
+        let file = try BackupJSONCodec.makeExportData(from: [Item(name: "水", quantity: 0)])
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: file) as? [[String: Any]])
+        payload[0].removeValue(forKey: "quantity")
+        XCTAssertThrowsError(try BackupImportValidator.decodeAndValidate(JSONSerialization.data(withJSONObject: payload)))
+        let legacy = Data("[{\"name\":\"水\"}]".utf8)
+        XCTAssertNil(try BackupImportValidator.decodeAndValidate(legacy).first?.quantity)
     }
 
     func testRejectsInvalidDateBeforeImport() {
@@ -93,6 +107,134 @@ final class BackupImportValidatorTests: XCTestCase {
         let data = Data(repeating: 0x20, count: BackupImportValidator.maximumFileSize + 1)
         XCTAssertThrowsError(try BackupImportValidator.decodeAndValidate(data))
     }
+
+    @MainActor
+    private func makeBackupContext() throws -> ModelContext {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: Item.self, Bag.self, Family.self, User.self,
+                                           configurations: config)
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        return context
+    }
+
+    @MainActor
+    private func restore(_ file: Data, to family: Family?, in context: ModelContext) throws -> Int {
+        let rows = try BackupImportValidator.decodeAndValidate(file)
+        let prepared = try BackupRestoreService.prepareRestore(for: rows, targetFamily: family,
+                                                               includeExistingData: true, in: context)
+        XCTAssertTrue(InventoryStore.commit(context) {
+            BackupRestoreService.insert(prepared, in: context)
+        })
+        return prepared.rows.count
+    }
+
+    @MainActor
+    func testBackupRoundTripIncludesZeroAndSeparateIdenticalRowsAndDoesNotReviveTrash() throws {
+        let quantityZero = Item(name: "使用済み", quantity: 0)
+        let duplicateA = Item(name: "同じ内容", quantity: 2, category: "waterDrink")
+        let duplicateB = Item(name: "同じ内容", quantity: 2, category: "waterDrink")
+        let trash = Item(name: "ゴミ箱", quantity: 9, deletedAt: Date())
+        let file = try BackupJSONCodec.makeExportData(from: [quantityZero, duplicateA, duplicateB, trash])
+        let context = try makeBackupContext()
+
+        XCTAssertEqual(try restore(file, to: nil, in: context), 3)
+        var restored = try context.fetch(FetchDescriptor<Item>())
+        XCTAssertEqual(Set(restored.map(\.id)), Set([quantityZero.id, duplicateA.id, duplicateB.id]))
+        XCTAssertEqual(restored.map(\.quantity).sorted(), [0, 2, 2])
+        XCTAssertEqual(restored.map(\.quantity).reduce(0, +), 4)
+        XCTAssertEqual(restored.first { $0.id == duplicateA.id }?.createdAt, duplicateA.createdAt)
+
+        let changed = try XCTUnwrap(restored.first { $0.id == duplicateA.id })
+        changed.quantity = 1
+        try context.save()
+        XCTAssertEqual(try restore(file, to: nil, in: context), 0)
+        restored = try context.fetch(FetchDescriptor<Item>())
+        XCTAssertEqual(restored.map(\.quantity).sorted(), [0, 1, 2])
+    }
+
+    @MainActor
+    func testLegacyFieldsMultiplicityAndExistingUnassignedFallbackStillRestore() throws {
+        let file = Data("""
+            [
+              {"name":"同じ内容","jan":"4900000000000","quantity":2,"expiryDate":"2031-5-7","bag_name":"玄関","createdAt":"external-note","itemID":"vendor-5"},
+              {"name":"同じ内容","barcode":"4900000000000","quantity":2,"expiryDate":"2031-05-07","storageName":"玄関"},
+              {"name":"使用済み","quantity":0}
+            ]
+            """.utf8)
+        let context = try makeBackupContext()
+        let family = Family(name: "既存のローカル世帯")
+        let bag = Bag(name: "玄関")
+        let identical = Item(name: "同じ内容", janCode: "4900000000000", quantity: 2,
+                             expiryDate: BackupJSONCodec.makeDayFormatter().date(from: "2031-05-07"))
+        identical.bag = bag
+        context.insert(family)
+        context.insert(bag)
+        context.insert(identical)
+        try context.save()
+
+        XCTAssertEqual(try restore(file, to: family, in: context), 2)
+        XCTAssertEqual(try restore(file, to: family, in: context), 0)
+        let rows = InventoryStore.scopedItems(try context.fetch(FetchDescriptor<Item>()), family: family)
+        XCTAssertEqual(rows.map(\.quantity).sorted(), [0, 2, 2])
+        XCTAssertTrue(rows.allSatisfy { $0.family == nil })
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Bag>()).count, 1)
+    }
+
+    @MainActor
+    func testUnestablishedSharedRestoreDoesNotHideOrSendUnassignedStock() throws {
+        let context = try makeBackupContext()
+        let pendingShare = Family(name: "準備中")
+        pendingShare.cloudKitPendingSync = true
+        let privateStock = Item(name: "端末の未所属在庫", quantity: 7)
+        context.insert(pendingShare)
+        context.insert(privateStock)
+        try context.save()
+
+        let data = Data("[{\"name\":\"復元候補\",\"quantity\":2}]".utf8)
+        let rows = try BackupImportValidator.decodeAndValidate(data)
+        XCTAssertThrowsError(try BackupRestoreService.prepareRestore(for: rows, targetFamily: pendingShare,
+                                                                     includeExistingData: true, willSyncToCloudKit: true,
+                                                                     in: context))
+        XCTAssertNil(privateStock.family)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Item>()).count, 1)
+    }
+
+    @MainActor
+    func testVersionedRestoreToAnotherFamilyDoesNotReuseOrReplaceSourceID() throws {
+        let context = try makeBackupContext()
+        let home = Family(name: "元")
+        let other = Family(name: "復元先")
+        let row = Item(name: "水", quantity: 2)
+        row.family = home
+        context.insert(home)
+        context.insert(other)
+        context.insert(row)
+        try context.save()
+
+        let file = try BackupJSONCodec.makeExportData(from: [row])
+        XCTAssertEqual(try restore(file, to: other, in: context), 1)
+        XCTAssertEqual(try restore(file, to: other, in: context), 0)
+        let all = try context.fetch(FetchDescriptor<Item>())
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(Set(all.map(\.id)).count, 2)
+        XCTAssertEqual(all.first { $0.family?.id == home.id }?.id, row.id)
+        XCTAssertEqual(all.first { $0.family?.id == other.id }?.quantity, 2)
+    }
+
+    func testVersionedCollisionIsNotSilentlyDroppedOrMerged() throws {
+        let existing = Item(name: "既存在庫", quantity: 8)
+        existing.createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let incoming = Item(name: "別商品", quantity: 2)
+        incoming.id = existing.id
+        incoming.createdAt = existing.createdAt.addingTimeInterval(5)
+        let file = try BackupJSONCodec.makeExportData(from: [incoming])
+        let payload = try BackupImportValidator.decodeAndValidate(file)
+        XCTAssertThrowsError(try BackupRestorePlanner.plan(payload, existingAll: [existing], targetFamilyID: nil))
+        XCTAssertEqual(existing.quantity, 8)
+        XCTAssertThrowsError(try BackupJSONCodec.makeExportData(from: [existing, incoming]))
+    }
+
 }
 
 final class FirstLaunchTutorialPresentationPolicyTests: XCTestCase {

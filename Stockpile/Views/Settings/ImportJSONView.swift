@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
@@ -10,6 +11,10 @@ struct BackupImportPayload: Decodable {
     let bagName: String?
     let locationNote: String?
     let category: String?
+    let backupVersion: Int?
+    let itemID: UUID?
+    let createdAt: Date?
+    let familyID: UUID?
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -22,6 +27,17 @@ struct BackupImportPayload: Decodable {
         expiryDate = try container.decodeIfPresent(String.self, forKey: .expiryDate)
         locationNote = try container.decodeIfPresent(String.self, forKey: .locationNote)
         category = try container.decodeIfPresent(String.self, forKey: .category)
+        backupVersion = try container.decodeIfPresent(Int.self, forKey: .backupVersion)
+        // Older exports and hand-made legacy files could contain arbitrary extra keys.
+        if backupVersion == 2 {
+            itemID = try container.decodeIfPresent(UUID.self, forKey: .itemID)
+            createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
+            familyID = try container.decodeIfPresent(UUID.self, forKey: .familyID)
+        } else {
+            itemID = nil
+            createdAt = nil
+            familyID = nil
+        }
         bagName =
             try container.decodeIfPresent(String.self, forKey: .bagName)
             ?? container.decodeIfPresent(String.self, forKey: .bagname)
@@ -49,6 +65,10 @@ struct BackupImportPayload: Decodable {
         case bagname
         case bag_name
         case storageName
+        case backupVersion
+        case itemID
+        case createdAt
+        case familyID
     }
 }
 
@@ -61,6 +81,10 @@ struct BackupExportItem: Encodable {
     let bagName: String?
     let locationNote: String?
     let category: String?
+    let backupVersion = 2
+    let itemID: UUID
+    let createdAt: Date
+    let familyID: UUID?
 
     init(item: Item, dateFormatter: DateFormatter) {
         name = item.name
@@ -70,17 +94,32 @@ struct BackupExportItem: Encodable {
         bagName = item.bag?.name
         locationNote = item.locationNote
         category = item.category
+        itemID = item.id
+        createdAt = item.createdAt
+        familyID = item.family?.id
     }
 }
 
 enum BackupJSONCodec {
     static func makeExportData(from items: [Item]) throws -> Data {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let payload = items.map { BackupExportItem(item: $0, dateFormatter: formatter) }
+        let formatter = makeDayFormatter()
+        let active = items.filter(\.isActive)
+        guard Set(active.map(\.id)).count == active.count else {
+            throw BackupImportValidator.ValidationError.duplicateExportID
+        }
+        let payload = active.map { BackupExportItem(item: $0, dateFormatter: formatter) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return try encoder.encode(payload)
+    }
+
+    static func makeDayFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        return formatter
     }
 }
 
@@ -91,7 +130,7 @@ enum BackupImportValidator {
     static let maximumJANLength = 32
     static let maximumBagNameLength = 200
     static let maximumLocationNoteLength = 2_000
-    static let validQuantityRange = 1...999_999
+    static let validQuantityRange = 0...999_999
 
     enum ValidationError: LocalizedError {
         case fileTooLarge
@@ -99,7 +138,12 @@ enum BackupImportValidator {
         case emptyName(index: Int)
         case fieldTooLong(field: String, index: Int)
         case invalidQuantity(index: Int)
+        case missingQuantity(index: Int)
         case invalidExpiryDate(index: Int)
+        case invalidIdentity(index: Int)
+        case identityConflict
+        case duplicateExportID
+        case unresolvedSharedScope
 
         var errorDescription: String? {
             switch self {
@@ -112,9 +156,19 @@ enum BackupImportValidator {
             case .fieldTooLong(let field, let index):
                 return "\(index + 1)件目の\(field)が長すぎます"
             case .invalidQuantity(let index):
-                return "\(index + 1)件目の数量は1から999,999の範囲で指定してください"
+                return "\(index + 1)件目の数量は0から999,999の範囲で指定してください"
+            case .missingQuantity(let index):
+                return L10n.format("%@件目の数量がありません", String(index + 1))
             case .invalidExpiryDate(let index):
                 return "\(index + 1)件目の期限はyyyy-MM-dd形式で指定してください"
+            case .invalidIdentity(let index):
+                return L10n.format("%@件目のバックアップ識別情報が不正です", String(index + 1))
+            case .identityConflict:
+                return L10n.string("復元データの識別情報が既存の在庫と競合しています。既存の在庫は変更していません。")
+            case .duplicateExportID:
+                return L10n.string("同じ識別情報の在庫が複数あるため、バックアップを作れませんでした。")
+            case .unresolvedSharedScope:
+                return L10n.string("共有先の在庫を確認できません。端末だけに復元するか、iCloud共有を確認してから再試行してください。")
             }
         }
     }
@@ -129,12 +183,17 @@ enum BackupImportValidator {
             throw ValidationError.tooManyItems
         }
 
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        dateFormatter.isLenient = false
+        let dateFormatter = BackupJSONCodec.makeDayFormatter()
+        var seenIDs = Set<UUID>()
 
         for (index, payload) in payloads.enumerated() {
+            if let version = payload.backupVersion {
+                guard version == 2, let id = payload.itemID, payload.createdAt != nil,
+                      seenIDs.insert(id).inserted else {
+                    throw ValidationError.invalidIdentity(index: index)
+                }
+                guard payload.quantity != nil else { throw ValidationError.missingQuantity(index: index) }
+            }
             let name = payload.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw ValidationError.emptyName(index: index) }
             guard name.count <= maximumNameLength else {
@@ -153,14 +212,213 @@ enum BackupImportValidator {
             if let quantity = payload.quantity, !validQuantityRange.contains(quantity) {
                 throw ValidationError.invalidQuantity(index: index)
             }
-            if let expiryDate = payload.expiryDate,
-               dateFormatter.date(from: expiryDate) == nil {
+            if let expiryDate = payload.expiryDate, dateFormatter.date(from: expiryDate) == nil {
                 throw ValidationError.invalidExpiryDate(index: index)
             }
         }
 
         return payloads
     }
+}
+
+/// 同じ内容の複数行を 1 件に丸めない。旧形式に ID はないため、
+/// 既存の未対応行と 1 対 1 で突き合わせ、足りない行だけを追加する。
+enum BackupRestorePlanner {
+    struct Signature: Hashable {
+        let name: String
+        let janCode: String?
+        let quantity: Int
+        let expiryDate: String?
+        let locationNote: String?
+        let bagKey: String?
+        let category: String?
+
+        init(name: String, janCode: String?, quantity: Int, expiryDate: String?,
+             locationNote: String?, bagName: String?, category: String?) {
+            self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.janCode = BackupRestorePlanner.normalized(janCode)
+            self.quantity = quantity
+            self.expiryDate = expiryDate
+            self.locationNote = BackupRestorePlanner.normalized(locationNote)
+            self.bagKey = BackupRestorePlanner.bagKey(bagName)
+            self.category = category
+        }
+    }
+
+    struct Row {
+        let payload: BackupImportPayload
+        let id: UUID?
+    }
+
+    static func plan(
+        _ payloads: [BackupImportPayload], existingAll: [Item], targetFamilyID: UUID?
+    ) throws -> [Row] {
+        let formatter = BackupJSONCodec.makeDayFormatter()
+        let groupedByID = Dictionary(grouping: existingAll, by: \.id)
+        let inScope = existingAll.filter { $0.family?.id == targetFamilyID }
+        // The stock screen may hide physical duplicates of one UUID; they are not proof
+        // of two separate rows. Stop on an inconsistent destination rather than count them.
+        guard Set(inScope.map(\.id)).count == inScope.count else {
+            throw BackupImportValidator.ValidationError.identityConflict
+        }
+        var matchedIDs = Set<UUID>()
+        var planned: [Int: Row] = [:]
+
+        // ID 付き行の既存対応を先に予約する。混在した旧行が同じ品を再利用しない。
+        for (index, payload) in payloads.enumerated() where payload.backupVersion == 2 {
+            guard let sourceID = payload.itemID, let createdAt = payload.createdAt else {
+                throw BackupImportValidator.ValidationError.invalidIdentity(index: index)
+            }
+            let id = payload.familyID == targetFamilyID
+                ? sourceID : localID(for: sourceID, targetFamilyID: targetFamilyID)
+            guard matchedIDs.insert(id).inserted else {
+                throw BackupImportValidator.ValidationError.identityConflict
+            }
+            if let matches = groupedByID[id] {
+                guard matches.count == 1, let existing = matches.first, existing.isActive,
+                      existing.family?.id == targetFamilyID, existing.createdAt == createdAt else {
+                    throw BackupImportValidator.ValidationError.identityConflict
+                }
+                // 同じ品が現在もあるときは、古いファイルで現在値を上書きしない。
+            } else {
+                planned[index] = Row(payload: payload, id: id)
+            }
+        }
+
+        var remaining: [Signature: Int] = [:]
+        for item in inScope where item.isActive && !matchedIDs.contains(item.id) {
+            let signature = Signature(name: item.name, janCode: item.janCode, quantity: item.quantity,
+                                      expiryDate: item.expiryDate.map(formatter.string(from:)),
+                                      locationNote: item.locationNote, bagName: item.bag?.name,
+                                      category: resolvedCategory(item.category))
+            remaining[signature, default: 0] += 1
+        }
+        for (index, payload) in payloads.enumerated() where payload.backupVersion == nil {
+            let signature = Signature(name: payload.name, janCode: payload.janCode,
+                                      quantity: payload.quantity ?? 1,
+                                      expiryDate: payload.expiryDate.flatMap(formatter.date(from:)).map(formatter.string(from:)),
+                                      locationNote: payload.locationNote, bagName: payload.bagName,
+                                      category: payload.resolvedCategory)
+            if let count = remaining[signature], count > 0 {
+                remaining[signature] = count - 1
+            } else {
+                planned[index] = Row(payload: payload, id: nil)
+            }
+        }
+        return planned.keys.sorted().compactMap { planned[$0] }
+    }
+
+    private static func localID(for sourceID: UUID, targetFamilyID: UUID?) -> UUID {
+        // 別の世帯へのコピーは元のIDと衝突させない。同じ復元先への再投入は同じIDになる。
+        let key = "rakustock.backup.v2:" + (targetFamilyID?.uuidString ?? "unassigned") + ":" + sourceID.uuidString
+        let b = Array(SHA256.hash(data: Data(key.utf8)).prefix(16))
+        return UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], (b[6] & 0x0f) | 0x80, b[7],
+                           (b[8] & 0x3f) | 0x80, b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
+    }
+
+    static func normalized(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func bagKey(_ value: String?) -> String? {
+        normalized(value)?.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                                  locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    private static func resolvedCategory(_ value: String?) -> String? {
+        normalized(value).flatMap { ItemCategory(rawValue: $0)?.rawValue }
+    }
+}
+
+@MainActor
+enum BackupRestoreService {
+    struct PreparedRestore {
+        let rows: [BackupRestorePlanner.Row]
+        let itemFamily: Family?
+        let bagFamily: Family?
+        let existingBags: [Bag]
+        let projectedBagCount: Int
+    }
+
+    static func prepareRestore(
+        for payloads: [BackupImportPayload], targetFamily: Family?, includeExistingData: Bool,
+        willSyncToCloudKit: Bool = false, in modelContext: ModelContext
+    ) throws -> PreparedRestore {
+        // Fetch failure is not an empty inventory: stop before inserting anything.
+        let allItems = try modelContext.fetch(FetchDescriptor<Item>())
+        let allBags = try modelContext.fetch(FetchDescriptor<Bag>())
+        // A non-shared family that is currently displaying old unassigned rows must not
+        // start hiding them merely because this restore inserts its first assigned row.
+        let itemFamily: Family?
+        let bagFamily: Family?
+        if includeExistingData, let targetFamily, !targetFamily.prefersStrictCloudKitScoping {
+            let usesUnassignedItems = !allItems.contains { $0.family?.id == targetFamily.id }
+                && allItems.contains { $0.family == nil }
+            let usesUnassignedBags = !allBags.contains { $0.family?.id == targetFamily.id }
+                && allBags.contains { $0.family == nil }
+            // Do not convert an explicit shared restore into a local-orphan import or
+            // start hiding/sending currently visible unassigned rows in a preparing family.
+            guard !willSyncToCloudKit || !(usesUnassignedItems || usesUnassignedBags) else {
+                throw BackupImportValidator.ValidationError.unresolvedSharedScope
+            }
+            itemFamily = usesUnassignedItems ? nil : targetFamily
+            bagFamily = usesUnassignedBags ? nil : targetFamily
+        } else {
+            itemFamily = targetFamily
+            bagFamily = targetFamily
+        }
+
+        let rows = try BackupRestorePlanner.plan(payloads, existingAll: allItems, targetFamilyID: itemFamily?.id)
+        let scopedBags = allBags.filter { $0.family?.id == bagFamily?.id && $0.isActive }
+        var bagKeys = Set(scopedBags.compactMap { BackupRestorePlanner.bagKey($0.name) })
+        let uniqueExistingKeys = bagKeys.count
+        bagKeys.formUnion(rows.compactMap { BackupRestorePlanner.bagKey($0.payload.bagName) })
+        return PreparedRestore(rows: rows, itemFamily: itemFamily, bagFamily: bagFamily, existingBags: scopedBags,
+                               projectedBagCount: scopedBags.count + bagKeys.count - uniqueExistingKeys)
+    }
+
+    static func insert(_ prepared: PreparedRestore, in modelContext: ModelContext) {
+        let formatter = BackupJSONCodec.makeDayFormatter()
+        var bagCache: [String: Bag] = [:]
+        for bag in prepared.existingBags {
+            if let key = BackupRestorePlanner.bagKey(bag.name), bagCache[key] == nil {
+                bagCache[key] = bag
+            }
+        }
+        for row in prepared.rows {
+            let payload = row.payload
+            let item = Item(
+                name: payload.name,
+                janCode: BackupRestorePlanner.normalized(payload.janCode),
+                quantity: payload.quantity ?? 1,
+                expiryDate: payload.expiryDate.flatMap(formatter.date(from:)),
+                locationNote: payload.locationNote,
+                category: payload.resolvedCategory
+            )
+            if let id = row.id, let createdAt = payload.createdAt {
+                item.id = id
+                item.createdAt = createdAt
+            }
+            item.family = prepared.itemFamily
+
+            if let name = BackupRestorePlanner.normalized(payload.bagName),
+               let key = BackupRestorePlanner.bagKey(name) {
+                if let bag = bagCache[key] {
+                    item.bag = bag
+                } else {
+                    let newBag = Bag(name: name)
+                    newBag.family = prepared.bagFamily
+                    modelContext.insert(newBag)
+                    bagCache[key] = newBag
+                    item.bag = newBag
+                }
+            }
+            modelContext.insert(item)
+        }
+    }
+
 }
 
 /// バックアップ復元ビュー
@@ -387,20 +645,6 @@ struct ImportJSONView: View {
         let payloads = pendingImportPayloads
         clearPendingRestoreChoice()
 
-        guard projectedBagCount(
-            for: payloads,
-            targetFamily: nil,
-            includeExistingData: false
-        ) <= PremiumAccessManager.freeBagLimit
-            || premiumAccessManager.hasPremiumAccess else {
-            premiumAccessManager.presentPaywall(for: .bagLimit) {
-                Task {
-                    await self.restorePendingPayloadsLocally(with: payloads)
-                }
-            }
-            return
-        }
-
         await restorePendingPayloadsLocally(with: payloads)
     }
 
@@ -410,6 +654,7 @@ struct ImportJSONView: View {
             payloads,
             into: localFamily,
             syncToCloudKit: false,
+            insertTargetFamily: true,
             successMessage: { count in
                 L10n.format(
                     "%@件のアイテムを「%@」へローカル復元しました",
@@ -456,18 +701,28 @@ struct ImportJSONView: View {
         _ payloads: [BackupImportPayload],
         into targetFamily: Family?,
         syncToCloudKit: Bool,
+        insertTargetFamily: Bool = false,
         successMessage: @escaping (Int) -> String
     ) async {
-        let projectedBagTotal = projectedBagCount(for: payloads, targetFamily: targetFamily)
+        let prepared: BackupRestoreService.PreparedRestore
+        do {
+            prepared = try BackupRestoreService.prepareRestore(for: payloads, targetFamily: targetFamily,
+                                                               includeExistingData: !insertTargetFamily,
+                                                               willSyncToCloudKit: syncToCloudKit, in: modelContext)
+        } catch {
+            importResult = .error(L10n.format("復元に失敗しました: %@", error.localizedDescription))
+            return
+        }
 
         guard premiumAccessManager.hasPremiumAccess
-            || projectedBagTotal <= PremiumAccessManager.freeBagLimit else {
+            || prepared.projectedBagCount <= PremiumAccessManager.freeBagLimit else {
             premiumAccessManager.presentPaywall(for: .bagLimit) {
                 Task {
                     await self.restoreImportPayloads(
                         payloads,
                         into: targetFamily,
                         syncToCloudKit: syncToCloudKit,
+                        insertTargetFamily: insertTargetFamily,
                         successMessage: successMessage
                     )
                 }
@@ -475,30 +730,34 @@ struct ImportJSONView: View {
             return
         }
 
-        do {
-            let items = try buildImportItems(from: payloads, targetFamily: targetFamily)
-            for item in items {
-                modelContext.insert(item)
-            }
-            try modelContext.save()
-
-            if syncToCloudKit, let targetFamily {
-                let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                try await sharingService.syncFamilyDataToCloudKit(for: targetFamily)
-                try await sharingService.verifyCloudKitUpload(for: targetFamily)
-            }
-
-            importResult = .success(successMessage(items.count))
-        } catch {
-            importResult = .error(L10n.format("復元に失敗しました: %@", error.localizedDescription))
+        guard InventoryStore.commit(modelContext, changing: {
+            if insertTargetFamily, let targetFamily { modelContext.insert(targetFamily) }
+            BackupRestoreService.insert(prepared, in: modelContext)
+        }) else {
+            importResult = .error(L10n.string("在庫を保存できませんでした。入力を確認して再試行してください。"))
+            return
         }
+
+        if syncToCloudKit, let targetFamily {
+            do {
+                let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
+                try await sharingService.syncFamilyDataToCloudKit(for: targetFamily, attachOrphanLocalData: false)
+                try await sharingService.verifyCloudKitUpload(for: targetFamily)
+            } catch {
+                importResult = .error(L10n.format(
+                    "端末には%@件を復元しましたが、iCloud共有を確認できませんでした: %@",
+                    String(prepared.rows.count), error.localizedDescription
+                ))
+                return
+            }
+        }
+        importResult = .success(successMessage(prepared.rows.count))
     }
 
     private func makeLocalRestoreFamily() -> Family {
         let familyName = localRestoreFamilyName()
         let family = Family(name: familyName)
         family.markAsCurrent()
-        modelContext.insert(family)
         return family
     }
 
@@ -508,231 +767,6 @@ struct ImportJSONView: View {
             return L10n.format("%@（ローカル復元）", baseName)
         }
         return L10n.string("ローカル復元データ")
-    }
-
-    private func projectedBagCount(
-        for payloads: [BackupImportPayload],
-        targetFamily: Family?,
-        includeExistingData: Bool = true
-    ) -> Int {
-        struct ItemSignature: Hashable {
-            let name: String
-            let janCode: String?
-            let quantity: Int
-            let expiryDate: String?
-            let locationNote: String?
-            let bagName: String?
-        }
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-
-        func signature(
-            name: String,
-            janCode: String?,
-            quantity: Int,
-            expiryDate: Date?,
-            locationNote: String?,
-            bagName: String?
-        ) -> ItemSignature {
-            ItemSignature(
-                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                janCode: normalized(janCode),
-                quantity: quantity,
-                expiryDate: expiryDate.map { dateFormatter.string(from: $0) },
-                locationNote: normalized(locationNote),
-                bagName: normalized(bagName)
-            )
-        }
-
-        let existingBags: [Bag]
-        let existingItems: [Item]
-        if includeExistingData {
-            let bagDescriptor = FetchDescriptor<Bag>()
-            existingBags = ((try? modelContext.fetch(bagDescriptor)) ?? []).filter { bag in
-                guard let targetFamily else {
-                    return bag.family == nil
-                }
-                return bag.family?.id == targetFamily.id
-            }
-
-            let itemDescriptor = FetchDescriptor<Item>()
-            existingItems = ((try? modelContext.fetch(itemDescriptor)) ?? []).filter { item in
-                guard let targetFamily else {
-                    return item.family == nil
-                }
-                return item.family?.id == targetFamily.id
-            }
-        } else {
-            existingBags = []
-            existingItems = []
-        }
-
-        var allBagKeys = Set(existingBags.compactMap { bag in
-            bagLookupKey(bag.name)
-        })
-        var existingSignatures = Set(existingItems.map { item in
-            signature(
-                name: item.name,
-                janCode: item.janCode,
-                quantity: item.quantity,
-                expiryDate: item.expiryDate,
-                locationNote: item.locationNote,
-                bagName: item.bag?.name
-            )
-        })
-
-        for payload in payloads {
-            let expiryDate = payload.expiryDate.flatMap { dateFormatter.date(from: $0) }
-            let quantity = payload.quantity ?? 1
-            let itemSignature = signature(
-                name: payload.name,
-                janCode: payload.janCode,
-                quantity: quantity,
-                expiryDate: expiryDate,
-                locationNote: payload.locationNote,
-                bagName: payload.bagName
-            )
-
-            guard !existingSignatures.contains(itemSignature) else { continue }
-            existingSignatures.insert(itemSignature)
-
-            if let key = bagLookupKey(payload.bagName) {
-                allBagKeys.insert(key)
-            }
-        }
-        return allBagKeys.count
-    }
-
-    private func normalized(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private func bagLookupKey(_ value: String?) -> String? {
-        guard let normalized = normalized(value) else { return nil }
-        return normalized.folding(
-            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-            locale: .current
-        )
-    }
-
-    private func buildImportItems(
-        from importItems: [BackupImportPayload],
-        targetFamily: Family?
-    ) throws -> [Item] {
-        struct ItemSignature: Hashable {
-            let name: String
-            let janCode: String?
-            let quantity: Int
-            let expiryDate: String?
-            let locationNote: String?
-            let bagName: String?
-        }
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        
-        func signature(
-            name: String,
-            janCode: String?,
-            quantity: Int,
-            expiryDate: Date?,
-            locationNote: String?,
-            bagName: String?
-        ) -> ItemSignature {
-            ItemSignature(
-                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                janCode: normalized(janCode),
-                quantity: quantity,
-                expiryDate: expiryDate.map { dateFormatter.string(from: $0) },
-                locationNote: normalized(locationNote),
-                bagName: normalized(bagName)
-            )
-        }
-        
-        // 既存のBagを取得
-        let bagDescriptor = FetchDescriptor<Bag>()
-        let existingBags = ((try? modelContext.fetch(bagDescriptor)) ?? []).filter { bag in
-            guard let targetFamily else {
-                return bag.family == nil
-            }
-            return bag.family?.id == targetFamily.id
-        }
-        var bagCache: [String: Bag] = [:]
-        for bag in existingBags {
-            if let key = bagLookupKey(bag.name) {
-                bagCache[key] = bag
-            }
-        }
-
-        // 既存のItemを重複判定用に読み込む
-        let itemDescriptor = FetchDescriptor<Item>()
-        let existingItems = ((try? modelContext.fetch(itemDescriptor)) ?? []).filter { item in
-            guard let targetFamily else {
-                return item.family == nil
-            }
-            return item.family?.id == targetFamily.id
-        }
-        var existingSignatures = Set(existingItems.map { item in
-            signature(
-                name: item.name,
-                janCode: item.janCode,
-                quantity: item.quantity,
-                expiryDate: item.expiryDate,
-                locationNote: item.locationNote,
-                bagName: item.bag?.name
-            )
-        })
-        
-        var uniqueItems: [Item] = []
-        for importItem in importItems {
-            let expiryDate = importItem.expiryDate.flatMap { dateFormatter.date(from: $0) }
-            let quantity = importItem.quantity ?? 1
-            let signature = signature(
-                name: importItem.name,
-                janCode: importItem.janCode,
-                quantity: quantity,
-                expiryDate: expiryDate,
-                locationNote: importItem.locationNote,
-                bagName: importItem.bagName
-            )
-            
-            if existingSignatures.contains(signature) {
-                continue
-            }
-            
-            let item = Item(
-                name: importItem.name,
-                janCode: normalized(importItem.janCode),
-                quantity: quantity,
-                expiryDate: expiryDate,
-                locationNote: importItem.locationNote,
-                category: importItem.resolvedCategory
-            )
-            item.family = targetFamily
-            
-            // Bagの関連付け
-            if let bagName = normalized(importItem.bagName),
-               let bagKey = bagLookupKey(bagName) {
-                if let existingBag = bagCache[bagKey] {
-                    item.bag = existingBag
-                } else {
-                    // 新規Bagを作成
-                    let newBag = Bag(name: bagName)
-                    newBag.family = targetFamily
-                    modelContext.insert(newBag)
-                    bagCache[bagKey] = newBag
-                    item.bag = newBag
-                }
-            }
-            
-            uniqueItems.append(item)
-            existingSignatures.insert(signature)
-        }
-        
-        return uniqueItems
     }
 
     @ViewBuilder
@@ -945,14 +979,16 @@ struct ExportJSONView: View {
     }
 
     private var scopedItems: [Item] {
-        guard let family = currentFamily else {
-            return items.filter { $0.family == nil }
+        let scoped: [Item]
+        if let family = currentFamily {
+            let local = items.filter { $0.family?.id == family.id }
+            if !local.isEmpty || family.prefersStrictCloudKitScoping { scoped = local }
+            else { scoped = items.filter { $0.family == nil } }
+        } else {
+            scoped = items.filter { $0.family == nil }
         }
-        let familyItems = items.filter { $0.family?.id == family.id }
-        if !familyItems.isEmpty || family.prefersStrictCloudKitScoping {
-            return familyItems
-        }
-        return items.filter { $0.family == nil }
+        // Never deduplicate by ID before export: report an inconsistent source instead.
+        return scoped.filter(\.isActive)
     }
 
     private var scopedItemsCountText: String {
@@ -998,7 +1034,7 @@ struct ExportJSONView: View {
 
                         warningCard(
                             title: "バックアップは暗号化されません",
-                            message: "書き出しファイルは平文 JSON です。アイテム名、収納場所、位置メモ、JAN、期限情報が含まれる場合があるため、安全な保存先を選んで管理してください。"
+                            message: "書き出しファイルは平文 JSON です。アイテム名、収納場所、位置メモ、JAN、期限、品目や世帯の識別情報が含まれる場合があるため、安全な保存先を選んで管理してください。"
                         )
                         .riseIn(index: 3)
                     }

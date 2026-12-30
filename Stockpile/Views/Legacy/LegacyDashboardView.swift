@@ -18,9 +18,7 @@ struct LegacyDashboardView: View {
     @State private var showDeleteConfirmation = false
     @State private var showMoveSheet = false
     @State private var showCopySheet = false
-    @State private var deletedItemInfoList: [LegacyDeletedItemInfo] = []
-    @State private var showUndoSnackbar = false
-    @State private var undoWorkItem: DispatchWorkItem?
+    @State private var stockSaveError = false
     @State private var selectedExpiryFilter: ExpiryFilter = .all
     @State private var autoSyncedFamilyID: UUID?
     
@@ -133,13 +131,6 @@ struct LegacyDashboardView: View {
             return L10n.string("すべて")
         }
         return bag.name
-    }
-
-    private var deletedItemsMessage: String {
-        if deletedItemInfoList.count == 1, let first = deletedItemInfoList.first {
-            return L10n.format("「%@」を削除しました", first.name)
-        }
-        return L10n.format("%@件の備蓄品を削除しました", String(deletedItemInfoList.count))
     }
 
     private var bulkDeleteConfirmationTitle: String {
@@ -368,12 +359,6 @@ struct LegacyDashboardView: View {
         .task(id: currentFamily?.id) {
             await autoSyncFromCloudKitIfNeeded()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .didDeleteItems)) { notification in
-            guard let deletedItems = notification.object as? [LegacyDeletedItemInfo],
-                  !deletedItems.isEmpty else { return }
-            deletedItemInfoList = deletedItems
-            showUndoSnackbarWithTimeout()
-        }
         .overlay(alignment: .bottomTrailing) {
             if !isSelectionMode {
                 Button {
@@ -387,22 +372,6 @@ struct LegacyDashboardView: View {
                         .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: 4)
                 }
                 .padding()
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if showUndoSnackbar, !deletedItemInfoList.isEmpty {
-                LegacyUndoSnackbar(
-                    message: deletedItemsMessage,
-                    onUndo: {
-                        undoDelete(deletedItemInfoList)
-                    },
-                    onDismiss: {
-                        dismissUndoSnackbar()
-                    }
-                )
-                .padding(.horizontal)
-                .padding(.bottom, isSelectionMode ? 60 : 80)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .sheet(isPresented: $showStorageLocationPicker) {
@@ -440,91 +409,19 @@ struct LegacyDashboardView: View {
             }
             Button("キャンセル", role: .cancel) {}
         }
+        .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+            Button("閉じる", role: .cancel) {}
+        }
     }
     
     private func deleteItem(_ item: Item) {
-        deletedItemInfoList = [snapshotForUndo(from: item)]
-
-        do {
-            let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-            try sharingService.deleteItemLocally(item, in: currentFamily)
-        } catch {
-            #if DEBUG
-            print("ローカル削除に失敗: \(error)")
-            #endif
+        guard let snapshots = InventoryStore.deleteItems([item], in: modelContext, family: currentFamily) else {
+            stockSaveError = true
             return
         }
-        persistAndSyncFamilyDataIfPossible(needsNotificationReschedule: true)
-        
-        // スナックバーを表示
-        showUndoSnackbarWithTimeout()
+        NotificationCenter.default.post(name: .didDeleteItems, object: snapshots)
     }
-    
-    private func showUndoSnackbarWithTimeout() {
-        // 既存のタイマーをキャンセル
-        undoWorkItem?.cancel()
-        
-        withAnimation {
-            showUndoSnackbar = true
-        }
-        
-        // 5秒後に自動消去
-        let workItem = DispatchWorkItem { [self] in
-            dismissUndoSnackbar()
-        }
-        undoWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: workItem)
-    }
-    
-    private func undoDelete(_ infoList: [LegacyDeletedItemInfo]) {
-        let restoredAt = Date()
-        for info in infoList {
-            let newItem = Item(
-                name: info.name,
-                janCode: info.janCode,
-                quantity: info.quantity,
-                expiryDate: info.expiryDate,
-                locationNote: info.locationNote,
-                category: info.category
-            )
-            newItem.id = info.id
-            newItem.markUpdated(at: restoredAt)
-            if let bagId = info.bagId {
-                newItem.bag = scopedBags.first { $0.id == bagId }
-            }
-            newItem.family = currentFamily
-            modelContext.insert(newItem)
-        }
 
-        if let family = currentFamily {
-            do {
-                let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                for info in infoList {
-                    try sharingService.removeDeletionMarkerIfNeeded(forItemID: info.id, family: family)
-                }
-            } catch {
-                #if DEBUG
-                print("削除マーカーの取り消しに失敗: \(error)")
-                #endif
-            }
-        }
-        persistAndSyncFamilyDataIfPossible(needsNotificationReschedule: true)
-        
-        dismissUndoSnackbar()
-    }
-    
-    private func dismissUndoSnackbar() {
-        undoWorkItem?.cancel()
-        undoWorkItem = nil
-        withAnimation {
-            showUndoSnackbar = false
-        }
-        // 少し遅延して情報をクリア
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            deletedItemInfoList = []
-        }
-    }
-    
     private func exitSelectionModeIfNeeded() {
         if isSelectionMode {
             withAnimation {
@@ -535,84 +432,52 @@ struct LegacyDashboardView: View {
     }
     
     private func deleteSelectedItems() {
-        deletedItemInfoList = scopedItems
-            .filter { selectedItems.contains($0.id) }
-            .map { snapshotForUndo(from: $0) }
-
-        do {
-            let itemsToDelete = scopedItems.filter { selectedItems.contains($0.id) }
-            let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-            try sharingService.deleteItemsLocally(itemsToDelete, in: currentFamily)
-        } catch {
-            #if DEBUG
-            print("ローカル削除に失敗: \(error)")
-            #endif
+        let selected = scopedItems.filter { selectedItems.contains($0.id) }
+        guard let snapshots = InventoryStore.deleteItems(selected, in: modelContext, family: currentFamily) else {
+            stockSaveError = true
             return
         }
-        persistAndSyncFamilyDataIfPossible(needsNotificationReschedule: true)
-        if !deletedItemInfoList.isEmpty {
-            showUndoSnackbarWithTimeout()
-        }
         selectedItems.removeAll()
         isSelectionMode = false
+        NotificationCenter.default.post(name: .didDeleteItems, object: snapshots)
     }
-    
-    private func moveSelectedItems(to bagId: UUID?) {
+
+    private func moveSelectedItems(to bagId: UUID?) -> Bool {
         let targetBag = scopedBags.first { $0.id == bagId }
-        for item in scopedItems where selectedItems.contains(item.id) {
-            item.bag = targetBag
-            item.markUpdated()
-        }
-        persistAndSyncFamilyDataIfPossible()
-        selectedItems.removeAll()
-        isSelectionMode = false
-    }
-    
-    private func copySelectedItems(to bagId: UUID?) {
-        let targetBag = scopedBags.first { $0.id == bagId }
-        for item in scopedItems where selectedItems.contains(item.id) {
-            let newItem = Item(
-                name: item.name,
-                janCode: item.janCode,
-                quantity: item.quantity,
-                expiryDate: item.expiryDate,
-                locationNote: item.locationNote,
-                category: item.category
-            )
-            newItem.bag = targetBag
-            newItem.family = currentFamily
-            modelContext.insert(newItem)
-        }
-        persistAndSyncFamilyDataIfPossible(needsNotificationReschedule: true)
-        selectedItems.removeAll()
-        isSelectionMode = false
-    }
-
-    private func persistAndSyncFamilyDataIfPossible(needsNotificationReschedule: Bool = false) {
-        do {
-            try modelContext.save()
-        } catch {
-            #if DEBUG
-            print("ローカル保存に失敗: \(error)")
-            #endif
-            return
-        }
-
-        if needsNotificationReschedule {
-            NotificationManager.shared.requestReschedule(using: modelContext)
-        }
-
-        guard let family = currentFamily else { return }
-        Task {
-            do {
-                let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                try await sharingService.syncFamilyDataToCloudKit(for: family)
-            } catch {
-                #if DEBUG
-                print("CloudKit同期に失敗: \(error)")
-                #endif
+        guard bagId == nil || targetBag != nil else { return false }
+        guard InventoryStore.change(modelContext, family: currentFamily, needsNotificationReschedule: false, changing: {
+            for item in scopedItems where selectedItems.contains(item.id) {
+                item.bag = targetBag
+                item.markUpdated()
             }
-        }
+        }) else { return false }
+        selectedItems.removeAll()
+        isSelectionMode = false
+        return true
+    }
+
+    private func copySelectedItems(to bagId: UUID?) -> Bool {
+        let targetBag = scopedBags.first { $0.id == bagId }
+        guard bagId == nil || targetBag != nil else { return false }
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+            for item in scopedItems where selectedItems.contains(item.id) {
+                let newItem = Item(
+                    name: item.name,
+                    janCode: item.janCode,
+                    quantity: item.quantity,
+                    expiryDate: item.expiryDate,
+                    locationNote: item.locationNote,
+                    category: item.category,
+                    customCategoryId: item.customCategoryId
+                )
+                newItem.bag = targetBag
+                newItem.family = item.family
+                modelContext.insert(newItem)
+            }
+        }) else { return false }
+        selectedItems.removeAll()
+        isSelectionMode = false
+        return true
     }
 
     private func autoSyncFromCloudKitIfNeeded() async {
@@ -629,18 +494,6 @@ struct LegacyDashboardView: View {
         }
     }
 
-    private func snapshotForUndo(from item: Item) -> LegacyDeletedItemInfo {
-        LegacyDeletedItemInfo(
-            id: item.id,
-            name: item.name,
-            janCode: item.janCode,
-            quantity: item.quantity,
-            expiryDate: item.expiryDate,
-            locationNote: item.locationNote,
-            category: item.category,
-            bagId: item.bag?.id
-        )
-    }
 }
 
 // MARK: - Supporting Views
@@ -692,10 +545,11 @@ struct LegacyFilterChip: View {
 
 struct LegacyBulkMoveSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var stockSaveError = false
     let bags: [Bag]
     let selectedItems: Set<UUID>
     let items: [Item]
-    let onMove: (UUID?) -> Void
+    let onMove: (UUID?) -> Bool
 
     private var titleText: String {
         L10n.format("%@件を移動", String(selectedItems.count))
@@ -706,8 +560,7 @@ struct LegacyBulkMoveSheet: View {
             List {
                 Section {
                     Button {
-                        onMove(nil)
-                        dismiss()
+                        if onMove(nil) { dismiss() } else { stockSaveError = true }
                     } label: {
                         Label("未分類に移動", systemImage: "tray")
                     }
@@ -716,8 +569,7 @@ struct LegacyBulkMoveSheet: View {
                 Section("収納場所を選択") {
                     ForEach(bags) { bag in
                         Button {
-                            onMove(bag.id)
-                            dismiss()
+                            if onMove(bag.id) { dismiss() } else { stockSaveError = true }
                         } label: {
                             Label(bag.name, systemImage: "folder")
                         }
@@ -727,6 +579,9 @@ struct LegacyBulkMoveSheet: View {
             .navigationTitle(titleText)
             .navigationBarTitleDisplayMode(.inline)
             .localizedRefresh()
+            .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+                Button("閉じる", role: .cancel) {}
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") {
@@ -741,10 +596,11 @@ struct LegacyBulkMoveSheet: View {
 
 struct LegacyBulkCopySheet: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var stockSaveError = false
     let bags: [Bag]
     let selectedItems: Set<UUID>
     let items: [Item]
-    let onCopy: (UUID?) -> Void
+    let onCopy: (UUID?) -> Bool
 
     private var titleText: String {
         L10n.format("%@件をコピー", String(selectedItems.count))
@@ -755,8 +611,7 @@ struct LegacyBulkCopySheet: View {
             List {
                 Section {
                     Button {
-                        onCopy(nil)
-                        dismiss()
+                        if onCopy(nil) { dismiss() } else { stockSaveError = true }
                     } label: {
                         Label("未分類にコピー", systemImage: "tray")
                     }
@@ -765,8 +620,7 @@ struct LegacyBulkCopySheet: View {
                 Section("収納場所を選択") {
                     ForEach(bags) { bag in
                         Button {
-                            onCopy(bag.id)
-                            dismiss()
+                            if onCopy(bag.id) { dismiss() } else { stockSaveError = true }
                         } label: {
                             Label(bag.name, systemImage: "folder")
                         }
@@ -776,6 +630,9 @@ struct LegacyBulkCopySheet: View {
             .navigationTitle(titleText)
             .navigationBarTitleDisplayMode(.inline)
             .localizedRefresh()
+            .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+                Button("閉じる", role: .cancel) {}
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") {
@@ -789,17 +646,6 @@ struct LegacyBulkCopySheet: View {
 }
 
 // MARK: - Undo Snackbar
-
-struct LegacyDeletedItemInfo {
-    let id: UUID
-    let name: String
-    let janCode: String?
-    let quantity: Int
-    let expiryDate: Date?
-    let locationNote: String?
-    let category: String?
-    let bagId: UUID?
-}
 
 struct LegacyUndoSnackbar: View {
     let message: String

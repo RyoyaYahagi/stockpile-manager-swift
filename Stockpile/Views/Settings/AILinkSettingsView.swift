@@ -72,6 +72,13 @@ struct AILinkSettingsView: View {
           )
           .riseIn(index: 1)
 
+          if RelayPermissionStore.shared.killSwitchEnabled {
+            BackupWarningCard(
+              title: L10n.string("旧Museへの送信は停止中"),
+              message: L10n.string("緊急停止中は自動・手動送信ができません。旧設定やトークンの解除は引き続きできます。")
+            )
+          }
+
           if let sendResult {
             resultView(sendResult)
               .riseIn(index: 2)
@@ -152,9 +159,6 @@ struct AILinkSettingsView: View {
       .onChange(of: endpointString) { _, newValue in
         SnapshotLinkSettings.endpointURLString = newValue
       }
-      .onChange(of: writeToken) { _, newValue in
-        SnapshotLinkKeychain.saveWriteToken(newValue)
-      }
     }
   }
 
@@ -193,7 +197,13 @@ struct AILinkSettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
           Text(L10n.string("書き込みトークン"))
             .font(.subheadline.weight(.semibold))
-          SecureField(L10n.string("書き込みトークン"), text: $writeToken)
+          SecureField(L10n.string("書き込みトークン"), text: Binding(
+            get: { writeToken },
+            set: { value in
+              writeToken = value
+              SnapshotLinkKeychain.saveWriteToken(value)
+            }
+          ))
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .font(.footnote.monospaced())
@@ -306,7 +316,7 @@ struct AILinkSettingsView: View {
         .padding(.vertical, 6)
       }
       .buttonStyle(PrimaryActionButtonStyle())
-      .disabled(!isEnabled || isSending)
+      .disabled(!isEnabled || isSending || RelayPermissionStore.shared.killSwitchEnabled)
 
       if let lastSentText {
         Text(L10n.format("最終送信: %@", lastSentText))
@@ -433,6 +443,7 @@ struct AILinkSettingsView: View {
   }
 
   private func cleanupLegacySettings() {
+    LegacySnapshotSendGate.cancelPendingRequests()
     isEnabled = false
     autoUploadEnabled = false
     endpointString = ""
@@ -440,12 +451,13 @@ struct AILinkSettingsView: View {
     SnapshotLinkSettings.isEnabled = false
     SnapshotLinkSettings.autoUploadEnabled = false
     SnapshotLinkSettings.endpointURLString = ""
-    // Keychain削除専用メソッドがないため空文字保存（内部でSecItemDeleteのみ実行）で確実に消去する
-    SnapshotLinkKeychain.saveWriteToken("")
-    if googleLink.isSignedIn {
-      googleLink.signOut()
+    googleLink.signOut()
+    guard SnapshotLinkKeychain.deleteWriteToken() else {
+      cleanupCompletedMessage = nil
+      sendResult = .error(L10n.string("旧Museへの送信は無効にしましたが、トークンの削除を確認できませんでした。"))
+      return
     }
-    let message = "旧設定とトークンをすべて削除しました。"
+    let message = L10n.string("旧設定とトークンをこの端末から削除しました。")
     cleanupCompletedMessage = message
     sendResult = .success(message)
   }
@@ -462,15 +474,19 @@ struct AILinkSettingsView: View {
 
   /// 選択中の送信先に応じて送信する（G-04）
   private func performSend() async {
+    guard let permit = LegacySnapshotSendGate.begin() else {
+      sendResult = .error(L10n.string("外部連携の緊急停止により送信を中止しました"))
+      return
+    }
     switch destination {
     case .customURL:
-      await performSendToCustomURL()
+      await performSendToCustomURL(permit: permit)
     case .googleDrive:
-      await performSendToDrive()
+      await performSendToDrive(permit: permit)
     }
   }
 
-  private func performSendToCustomURL() async {
+  private func performSendToCustomURL(permit: LegacySnapshotSendGate.Permit) async {
     guard let endpoint = SnapshotLinkSettings.validatedEndpoint(endpointString) else {
       sendResult = .error(SnapshotUploadError.invalidEndpoint.errorDescription ?? "")
       return
@@ -490,7 +506,8 @@ struct AILinkSettingsView: View {
         familyName: currentFamily?.name
       )
       let response = try await SnapshotUploader.upload(
-        data: data, endpoint: endpoint, writeToken: token)
+        data: data, endpoint: endpoint, writeToken: token, permit: permit)
+      try LegacySnapshotSendGate.require(permit)
       SnapshotLinkSettings.setLastSentAt(Date(), for: .customURL)
       SnapshotLinkSettings.setLastUploadedFingerprint(
         SnapshotFingerprint.compute(items: scopedItems, familyName: currentFamily?.name),
@@ -504,7 +521,7 @@ struct AILinkSettingsView: View {
     }
   }
 
-  private func performSendToDrive() async {
+  private func performSendToDrive(permit: LegacySnapshotSendGate.Permit) async {
     isSending = true
     defer { isSending = false }
 
@@ -513,7 +530,8 @@ struct AILinkSettingsView: View {
         items: scopedItems,
         familyName: currentFamily?.name
       )
-      try await googleLink.uploadSnapshot(data: data)
+      try await googleLink.uploadSnapshot(data: data, permit: permit)
+      try LegacySnapshotSendGate.require(permit)
       SnapshotLinkSettings.setLastSentAt(Date(), for: .googleDrive)
       SnapshotLinkSettings.setLastUploadedFingerprint(
         SnapshotFingerprint.compute(items: scopedItems, familyName: currentFamily?.name),

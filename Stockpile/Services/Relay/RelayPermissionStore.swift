@@ -5,16 +5,20 @@ import Observation
 @MainActor
 @Observable
 final class RelayPermissionStore {
-    static let shared = RelayPermissionStore(auditLog: .shared)
+    static let shared = RelayPermissionStore(auditLog: .shared, onEmergencyStop: {
+        LegacySnapshotSendGate.cancelPendingRequests()
+    })
 
     private(set) var consentEnabled: Bool
     private(set) var consentGrantedAt: Date?
     private(set) var killSwitchEnabled: Bool
+    private(set) var legacySendGeneration = UUID()
     private(set) var permissions: [RelayCapability: RelayPermissionLevel]
 
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let keyPrefix: String
     @ObservationIgnored private let auditLog: RelayAuditLogStore?
+    @ObservationIgnored private let onEmergencyStop: @MainActor () -> Void
 
     private var consentEnabledKey: String { "\(keyPrefix).consentEnabled" }
     private var consentGrantedAtKey: String { "\(keyPrefix).consentGrantedAt" }
@@ -24,11 +28,13 @@ final class RelayPermissionStore {
     init(
         userDefaults: UserDefaults = .standard,
         keyPrefix: String = "relay.permissions.v1",
-        auditLog: RelayAuditLogStore? = nil
+        auditLog: RelayAuditLogStore? = nil,
+        onEmergencyStop: @escaping @MainActor () -> Void = {}
     ) {
         self.userDefaults = userDefaults
         self.keyPrefix = keyPrefix
         self.auditLog = auditLog
+        self.onEmergencyStop = onEmergencyStop
 
         self.consentEnabled = userDefaults.bool(forKey: "\(keyPrefix).consentEnabled")
         if let timestamp = userDefaults.object(forKey: "\(keyPrefix).consentGrantedAt") as? Double {
@@ -101,8 +107,12 @@ final class RelayPermissionStore {
 
     /// キルスイッチ（「外部連携をすべて停止」）を切り替える
     func setKillSwitch(_ enabled: Bool) {
+        if enabled != killSwitchEnabled {
+            legacySendGeneration = UUID()
+        }
         killSwitchEnabled = enabled
         persistFlags()
+        if enabled { onEmergencyStop() }
 
         auditLog?.record(
             action: "kill_switch.toggled",

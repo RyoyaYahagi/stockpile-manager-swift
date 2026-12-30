@@ -10,16 +10,14 @@ struct RenewExpirySheet: View {
 
     @Bindable var item: Item
 
-    @State private var expiryDate: Date
-    @State private var hasExpiry = true
+    @State private var expiry = ItemExpiryDraft()
+    @State private var stockSaveError = false
     @State private var quantity: Int
     @State private var showOCRCamera = false
     @State private var didReadFromPhoto = false
 
     init(item: Item) {
         self.item = item
-        let base = Calendar.current.date(byAdding: .year, value: 1, to: Date()) ?? Date()
-        _expiryDate = State(initialValue: base)
         _quantity = State(initialValue: max(1, item.quantity))
     }
 
@@ -35,7 +33,7 @@ struct RenewExpirySheet: View {
                         Text(item.name)
                             .font(.headline)
                             .foregroundStyle(AppTheme.ink)
-                        Text("新しく用意した分の賞味期限を入れてください。")
+                        Text("新しく用意した分の賞味期限を確認してください。日付を確定しない場合、入れ替え後は期限未設定になります。")
                             .font(.subheadline)
                             .foregroundStyle(AppTheme.inkSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -54,26 +52,16 @@ struct RenewExpirySheet: View {
                 .listRowBackground(AppTheme.card)
 
                 Section {
-                    Toggle("賞味期限を設定", isOn: $hasExpiry)
-                    if hasExpiry {
-                        DatePicker(
-                            "賞味期限",
-                            selection: $expiryDate,
-                            displayedComponents: .date
-                        )
-                        .datePickerStyle(.graphical)
-
-                        Button {
-                            openOCRCamera()
-                        } label: {
-                            Label("撮影して読み取る", systemImage: "camera")
-                        }
-
-                        if didReadFromPhoto {
-                            Label("パッケージから賞味期限を読み取りました", systemImage: "checkmark.circle.fill")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(AppTheme.accentInk)
-                        }
+                    ItemExpiryEditor(draft: $expiry)
+                    Button {
+                        openOCRCamera()
+                    } label: {
+                        Label("撮影して読み取る", systemImage: "camera")
+                    }
+                    if didReadFromPhoto && expiry.isChoosing {
+                        Label("読み取った候補を確認してください", systemImage: "camera")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AppTheme.accentInk)
                     }
                 }
                 .listRowBackground(AppTheme.card)
@@ -89,13 +77,16 @@ struct RenewExpirySheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .fontWeight(.bold)
+                        .disabled(expiry.isChoosing)
                 }
+            }
+            .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+                Button("閉じる", role: .cancel) {}
             }
             .sheet(isPresented: $showOCRCamera) {
                 OCRCameraView { detectedDate in
                     if let detectedDate {
-                        expiryDate = detectedDate
-                        hasExpiry = true
+                        expiry.propose(detectedDate)
                         didReadFromPhoto = true
                     }
                 }
@@ -106,8 +97,13 @@ struct RenewExpirySheet: View {
     }
 
     private func save() {
-        InventoryStore.renew(item, expiryDate: hasExpiry ? expiryDate : nil, quantity: quantity)
-        InventoryStore.saveAndSync(modelContext, family: currentFamily)
+        guard !expiry.isChoosing else { return }
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+            InventoryStore.renew(item, expiryDate: expiry.confirmedDate, quantity: quantity)
+        }) else {
+            stockSaveError = true
+            return
+        }
         dismiss()
     }
 
@@ -118,6 +114,41 @@ struct RenewExpirySheet: View {
         }
         premiumAccessManager.presentPaywall(for: .ocrQuota) {
             self.showOCRCamera = true
+        }
+    }
+}
+
+
+/// Shared by modern/refreshed registration, Legacy, and stock replacement.
+struct ItemExpiryEditor: View {
+    @Binding var draft: ItemExpiryDraft
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if draft.isChoosing {
+                DatePicker("賞味期限", selection: $draft.candidate, displayedComponents: .date)
+                    .datePickerStyle(.compact)
+                HStack {
+                    Button("この日付を確定") { draft.confirm() }
+                        .buttonStyle(.bordered)
+                    Button("日付入力を取り消す") { draft.cancelChoice() }
+                        .buttonStyle(.borderless)
+                }
+            } else {
+                if let confirmed = draft.confirmedDate {
+                    Text(confirmed, format: .dateTime.year().month().day())
+                } else {
+                    Text("期限未設定").foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button(L10n.string(draft.confirmedDate == nil ? "日付を入力" : "日付を変更")) { draft.propose() }
+                        .buttonStyle(.bordered)
+                    if draft.confirmedDate != nil {
+                        Button("未設定にする") { draft.clear() }
+                            .buttonStyle(.borderless)
+                    }
+                }
+            }
         }
     }
 }
