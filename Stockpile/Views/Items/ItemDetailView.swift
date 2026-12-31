@@ -170,7 +170,8 @@ struct ItemDetailView: View {
     private func setQuantity(_ newValue: Int) {
         let clamped = min(max(0, newValue), 9999)
         guard clamped != item.quantity else { return }
-        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(item)
             item.quantity = clamped
             item.markUpdated()
         }) else {

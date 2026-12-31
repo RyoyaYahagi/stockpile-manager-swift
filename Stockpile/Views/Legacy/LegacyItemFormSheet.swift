@@ -224,7 +224,7 @@ struct LegacyItemFormSheet: View {
         let selectedBag = scopedBags.first { $0.id == selectedBagId }
         let family = currentFamily
         
-        guard InventoryStore.change(modelContext, family: family, changing: {
+        guard InventoryStore.change(modelContext, family: family, changing: { journal in
             switch mode {
             case .add:
                 let newItem = Item(
@@ -234,11 +234,17 @@ struct LegacyItemFormSheet: View {
                     expiryDate: expiry.confirmedDate,
                     locationNote: trimmedNote.isEmpty ? nil : trimmedNote
                 )
+                let targetFamily = try InventoryStore.familyForAddingItem(in: modelContext, selectedFamily: family)
+                journal.rememberLinks(selectedBag)
+                journal.rememberLinks(targetFamily)
                 newItem.bag = selectedBag
-                newItem.family = try InventoryStore.familyForAddingItem(in: modelContext, selectedFamily: family)
+                newItem.family = targetFamily
                 modelContext.insert(newItem)
 
             case .edit(let item):
+                journal.remember(item)
+                journal.rememberLinks(item.bag)
+                journal.rememberLinks(selectedBag)
                 item.name = trimmedName
                 item.janCode = normalizedJANCode
                 item.quantity = quantity

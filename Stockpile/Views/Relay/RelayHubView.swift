@@ -1654,7 +1654,8 @@ struct RelayHubView: View {
     }
 
     private func restoreItem(_ item: Item) {
-        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(item)
             TrashRetentionService.restore(item)
         }) else {
             trashFeedbackMessage = L10n.string("変更を保存できませんでした。もう一度お試しください。")
@@ -1664,7 +1665,8 @@ struct RelayHubView: View {
     }
 
     private func restoreBag(_ bag: Bag) {
-        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(bag)
             TrashRetentionService.restore(bag)
         }) else {
             trashFeedbackMessage = L10n.string("変更を保存できませんでした。もう一度お試しください。")
@@ -1674,7 +1676,8 @@ struct RelayHubView: View {
     }
 
     private func restoreCategory(_ category: CustomCategory) {
-        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(category)
             TrashRetentionService.restore(category)
         }) else {
             trashFeedbackMessage = L10n.string("変更を保存できませんでした。もう一度お試しください。")

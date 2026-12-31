@@ -151,15 +151,108 @@ enum InventoryStore {
         item.markUpdated()
     }
 
+    /// SwiftData can clear its bookkeeping after a save failure while a registered object
+    /// still returns the attempted values. Capture only this action's existing models before
+    /// writing to them. Inserts/deletes remain SwiftData's responsibility; the journal never
+    /// inserts, deletes, or saves during recovery.
+    @MainActor
+    final class RollbackJournal {
+        private let context: ModelContext
+        private var capturedModels = Set<ObjectIdentifier>()
+        private var capturedLinks = Set<ObjectIdentifier>()
+        private var modelRestores: [() -> Void] = []
+        private var linkRestores: [() -> Void] = []
+
+        fileprivate init(context: ModelContext) { self.context = context }
+
+        private func field<M: PersistentModel, V: Equatable>(
+            _ model: M, _ keyPath: ReferenceWritableKeyPath<M, V>
+        ) -> () -> Void {
+            let original = model[keyPath: keyPath]
+            return { [context] in
+                guard model.modelContext === context, model[keyPath: keyPath] != original else { return }
+                model[keyPath: keyPath] = original
+            }
+        }
+
+        private func capture<M: PersistentModel>(_ model: M) -> Bool {
+            model.modelContext === context && capturedModels.insert(ObjectIdentifier(model)).inserted
+        }
+
+        private func captureLinks<M: PersistentModel>(_ model: M) -> Bool {
+            model.modelContext === context && capturedLinks.insert(ObjectIdentifier(model)).inserted
+        }
+
+        func remember(_ item: Item) {
+            guard capture(item) else { return }
+            modelRestores += [
+                field(item, \.name), field(item, \.janCode), field(item, \.quantity),
+                field(item, \.expiryDate), field(item, \.locationNote), field(item, \.category),
+                field(item, \.customCategoryId), field(item, \.notified30), field(item, \.notified7),
+                field(item, \.notified1), field(item, \.updatedAt), field(item, \.deletedAt),
+                field(item, \.family), field(item, \.bag)
+            ]
+        }
+
+        func remember(_ bag: Bag) {
+            guard capture(bag) else { return }
+            modelRestores += [
+                field(bag, \.name), field(bag, \.updatedAt), field(bag, \.deletedAt), field(bag, \.family)
+            ]
+        }
+
+        func remember(_ category: CustomCategory) {
+            guard capture(category) else { return }
+            modelRestores += [
+                field(category, \.name), field(category, \.icon),
+                field(category, \.updatedAt), field(category, \.deletedAt)
+            ]
+        }
+
+        func remember(_ marker: CloudKitDeletionMarker) {
+            guard capture(marker) else { return }
+            modelRestores += [field(marker, \.deletedAt), field(marker, \.isPendingUpload)]
+        }
+
+        func rememberLinks(_ family: Family?) {
+            guard let family, captureLinks(family) else { return }
+            linkRestores += [field(family, \.items), field(family, \.bags)]
+        }
+
+        func rememberLinks(_ bag: Bag?) {
+            guard let bag, captureLinks(bag) else { return }
+            linkRestores.append(field(bag, \.items))
+        }
+
+        fileprivate func restore() {
+            // Restore both the direct references and the inverse collections displayed in the UI.
+            for restore in modelRestores { restore() }
+            for restore in linkRestores { restore() }
+        }
+    }
+
     /// Mutations run synchronously from a clean context. A failed action cannot overwrite an
     /// unrelated unsaved edit, trigger notifications/sync, or leave a mutation for autosave.
     @MainActor
     static func commit(
         _ context: ModelContext, save: (ModelContext) throws -> Void = { try $0.save() },
-        changing: () throws -> Void
+        changing: (RollbackJournal) throws -> Void
     ) -> Bool {
-        commit(hasChanges: context.hasChanges, changing: changing,
-               save: { try save(context) }, rollback: { context.rollback() })
+        context.processPendingChanges()
+        let journal = RollbackJournal(context: context)
+        return commit(hasChanges: context.hasChanges, changing: {
+            try changing(journal)
+            context.processPendingChanges()
+        }, save: {
+            try save(context)
+        }, rollback: {
+            context.processPendingChanges()
+            context.rollback()
+            journal.restore()
+            context.processPendingChanges()
+            // Compensation writes only saved values; clear any bookkeeping they caused.
+            if context.hasChanges { context.rollback() }
+        })
     }
 
     static func commit(
@@ -179,7 +272,7 @@ enum InventoryStore {
     @MainActor
     static func change(
         _ context: ModelContext, family: Family?, needsNotificationReschedule: Bool = true,
-        changing: () throws -> Void
+        changing: (RollbackJournal) throws -> Void
     ) -> Bool {
         guard commit(context, changing: changing) else { return false }
         afterLocalSave(context, families: family.map { [$0] } ?? [],
@@ -205,10 +298,10 @@ enum InventoryStore {
         // Capture families before SwiftData invalidates deleted items.
         let deletionTargets = items.map { ($0, $0.family ?? family) }
         let families = deletionTargets.compactMap { $0.1 }
-        guard commit(context, changing: {
+        guard commit(context, changing: { journal in
             let sharing = CloudKitFamilySharingService(modelContext: context)
             for (item, target) in deletionTargets {
-                try sharing.deleteItemLocally(item, in: target)
+                try sharing.deleteItemLocally(item, in: target, journal: journal)
             }
         }) else { return nil }
         afterLocalSave(context, families: families)
@@ -221,7 +314,7 @@ enum InventoryStore {
     static func undoDeletion(_ snapshots: [DeletedItemInfo], in context: ModelContext) -> Bool {
         var syncFamilies: [Family] = []
         let restoredAt = Date()
-        guard commit(context, changing: {
+        guard commit(context, changing: { journal in
             let families = try context.fetch(FetchDescriptor<Family>())
             let bags = try context.fetch(FetchDescriptor<Bag>())
             let itemsByID = Dictionary(grouping: try context.fetch(FetchDescriptor<Item>()), by: \.id)
@@ -250,6 +343,8 @@ enum InventoryStore {
                         throw UndoError.conflictingIdentity
                     }
                 } else {
+                    journal.rememberLinks(family)
+                    journal.rememberLinks(bag)
                     context.insert(snapshot.restoredItem(family: family, bag: bag, at: restoredAt))
                 }
                 if let markerFamily {
@@ -260,28 +355,6 @@ enum InventoryStore {
             }
         }) else { return false }
         afterLocalSave(context, families: syncFamilies)
-        return true
-    }
-
-    /// ローカル保存のあと、通知の再設定と家族への同期を行う
-    @MainActor
-    @discardableResult
-    static func saveAndSync(
-        _ modelContext: ModelContext,
-        family: Family?,
-        needsNotificationReschedule: Bool = true
-    ) -> Bool {
-        do {
-            try modelContext.save()
-        } catch {
-            #if DEBUG
-            print("ローカル保存に失敗: \(error)")
-            #endif
-            return false
-        }
-
-        afterLocalSave(modelContext, families: family.map { [$0] } ?? [],
-                       needsNotificationReschedule: needsNotificationReschedule)
         return true
     }
 
@@ -302,8 +375,9 @@ enum InventoryStore {
         let info = DeletedBagInfo(id: bag.id, name: bag.name, createdAt: bag.createdAt,
                                   familyID: bag.family?.id, deletionFamilyID: markerFamily?.id,
                                   linkedItems: Set(bag.resolvedItems.map(DeletedBagInfo.LinkedItem.init)))
-        guard change(context, family: markerFamily, needsNotificationReschedule: false, changing: {
-            try CloudKitFamilySharingService(modelContext: context).deleteBagLocally(bag, in: markerFamily)
+        guard change(context, family: markerFamily, needsNotificationReschedule: false, changing: { journal in
+            try CloudKitFamilySharingService(modelContext: context)
+                .deleteBagLocally(bag, in: markerFamily, journal: journal)
         }) else { return nil }
         return info
     }
@@ -311,7 +385,7 @@ enum InventoryStore {
     @MainActor
     static func undoBagDeletion(_ info: DeletedBagInfo, in context: ModelContext) -> Bool {
         var markerFamily: Family?
-        guard commit(context, changing: {
+        guard commit(context, changing: { journal in
             let families = try context.fetch(FetchDescriptor<Family>())
             let familyMatches = families.filter { $0.id == info.familyID }
             let markerMatches = families.filter { $0.id == info.deletionFamilyID }
@@ -329,6 +403,7 @@ enum InventoryStore {
             guard !bags.contains(where: { $0.id == info.id }) else {
                 throw UndoError.conflictingIdentity
             }
+            journal.rememberLinks(family)
             let newBag = Bag(name: info.name)
             newBag.id = info.id
             newBag.createdAt = info.createdAt
@@ -342,6 +417,7 @@ enum InventoryStore {
                 throw UndoError.conflictingIdentity
             }
             for item in matching where item.bag == nil {
+                journal.remember(item)
                 item.bag = newBag
                 item.markUpdated()
             }
@@ -361,7 +437,7 @@ enum InventoryStore {
         if needsNotificationReschedule {
             NotificationManager.shared.requestReschedule(using: modelContext)
         }
-        for family in deduplicated(families) {
+        for family in deduplicated(families) where family.isCloudKitSharedFamily {
             Task {
                 do {
                     let sharingService = CloudKitFamilySharingService(modelContext: modelContext)

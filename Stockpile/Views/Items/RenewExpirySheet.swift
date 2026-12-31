@@ -98,7 +98,8 @@ struct RenewExpirySheet: View {
 
     private func save() {
         guard !expiry.isChoosing else { return }
-        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(item)
             InventoryStore.renew(item, expiryDate: expiry.confirmedDate, quantity: quantity)
         }) else {
             stockSaveError = true

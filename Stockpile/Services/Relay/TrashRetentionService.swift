@@ -70,11 +70,14 @@ enum TrashRetentionService {
 
         var purgedCount = 0
 
-        guard InventoryStore.commit(modelContext, changing: {
+        guard InventoryStore.commit(modelContext, changing: { journal in
             let allItems = try modelContext.fetch(FetchDescriptor<Item>())
             let scopedItems = InventoryStore.scopedItems(allItems, family: family, includeDeleted: true)
             for item in scopedItems {
                 guard let deletedAt = item.deletedAt, deletedAt <= cutoffDate else { continue }
+                journal.remember(item)
+                journal.rememberLinks(item.family)
+                journal.rememberLinks(item.bag)
                 let targetFamily = family ?? item.family
                 if let targetFamily, targetFamily.isCloudKitSharedFamily {
                     try upsertDeletionMarker(
@@ -82,7 +85,7 @@ enum TrashRetentionService {
                         familyID: targetFamily.id,
                         entityType: .item,
                         targetRecordID: item.id.uuidString,
-                        deletedAt: now
+                        deletedAt: now, journal: journal
                     )
                 }
                 modelContext.delete(item)
@@ -92,9 +95,15 @@ enum TrashRetentionService {
             let scopedBags = InventoryStore.scopedBags(allBags, family: family, includeDeleted: true)
             for bag in scopedBags {
                 guard let deletedAt = bag.deletedAt, deletedAt <= cutoffDate else { continue }
-                for linkedItem in bag.resolvedItems where !linkedItem.isDeleted {
-                    linkedItem.bag = nil
-                    linkedItem.markUpdated(at: now)
+                journal.remember(bag)
+                journal.rememberLinks(bag)
+                journal.rememberLinks(bag.family)
+                for linkedItem in bag.resolvedItems {
+                    journal.remember(linkedItem)
+                    if !linkedItem.isDeleted {
+                        linkedItem.bag = nil
+                        linkedItem.markUpdated(at: now)
+                    }
                 }
                 let targetFamily = family ?? bag.family
                 if let targetFamily, targetFamily.isCloudKitSharedFamily {
@@ -103,7 +112,7 @@ enum TrashRetentionService {
                         familyID: targetFamily.id,
                         entityType: .bag,
                         targetRecordID: bag.id.uuidString,
-                        deletedAt: now
+                        deletedAt: now, journal: journal
                     )
                 }
                 modelContext.delete(bag)
@@ -135,7 +144,8 @@ enum TrashRetentionService {
         familyID: UUID,
         entityType: CloudKitDeletionMarkerEntityType,
         targetRecordID: String,
-        deletedAt: Date
+        deletedAt: Date,
+        journal: InventoryStore.RollbackJournal
     ) throws {
         let entityTypeRawValue = entityType.rawValue
         let descriptor = FetchDescriptor<CloudKitDeletionMarker>(
@@ -146,6 +156,7 @@ enum TrashRetentionService {
             }
         )
         if let existing = try modelContext.fetch(descriptor).first {
+            journal.remember(existing)
             existing.deletedAt = max(existing.deletedAt, deletedAt)
             existing.isPendingUpload = true
             return

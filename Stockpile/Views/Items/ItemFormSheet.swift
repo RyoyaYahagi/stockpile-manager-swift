@@ -482,7 +482,7 @@ struct ItemFormSheet: View {
         var savedItem: Item?
         var previousIdentity: ReadinessItemIdentity?
 
-        guard InventoryStore.change(modelContext, family: family, changing: {
+        guard InventoryStore.change(modelContext, family: family, changing: { journal in
             switch mode {
             case .add:
                 let category =
@@ -499,13 +499,19 @@ struct ItemFormSheet: View {
                     locationNote: trimmedNote.isEmpty ? nil : trimmedNote,
                     category: category?.rawValue
                 )
+                let targetFamily = try InventoryStore.familyForAddingItem(in: modelContext, selectedFamily: family)
+                journal.rememberLinks(selectedBag)
+                journal.rememberLinks(targetFamily)
                 newItem.bag = selectedBag
-                newItem.family = try InventoryStore.familyForAddingItem(in: modelContext, selectedFamily: family)
+                newItem.family = targetFamily
                 modelContext.insert(newItem)
                 savedItem = newItem
                 previousIdentity = nil
 
             case .edit(let item):
+                journal.remember(item)
+                journal.rememberLinks(item.bag)
+                journal.rememberLinks(selectedBag)
                 savedItem = item
                 previousIdentity = item.readinessIdentity
                 item.name = trimmedName

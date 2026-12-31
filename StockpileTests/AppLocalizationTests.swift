@@ -123,10 +123,41 @@ final class BackupImportValidatorTests: XCTestCase {
         let rows = try BackupImportValidator.decodeAndValidate(file)
         let prepared = try BackupRestoreService.prepareRestore(for: rows, targetFamily: family,
                                                                includeExistingData: true, in: context)
-        XCTAssertTrue(InventoryStore.commit(context) {
-            BackupRestoreService.insert(prepared, in: context)
+        XCTAssertTrue(InventoryStore.commit(context) { journal in
+            BackupRestoreService.insert(prepared, in: context, journal: journal)
         })
         return prepared.rows.count
+    }
+
+    @MainActor
+    func testFailedBackupRestoreDoesNotAddRowsOrLeaveLinksOnExistingBag() throws {
+        let context = try makeBackupContext()
+        let bag = Bag(name: "玄関")
+        let original = Item(name: "既存在庫", quantity: 3)
+        original.bag = bag
+        context.insert(bag)
+        context.insert(original)
+        try context.save()
+        let originalLinks = Set(bag.resolvedItems.map(\.id))
+        let file = Data("""
+            [{"name":"旧形式の数量0","quantity":0,"bagName":"玄関"},
+             {"name":"別の収納","quantity":2,"bagName":"新しい収納"}]
+            """.utf8)
+        let rows = try BackupImportValidator.decodeAndValidate(file)
+        let prepared = try BackupRestoreService.prepareRestore(for: rows, targetFamily: nil,
+                                                               includeExistingData: true, in: context)
+        XCTAssertEqual(prepared.rows.count, 2)
+        struct SimulatedDiskFailure: Error {}
+        XCTAssertFalse(InventoryStore.commit(context, save: { _ in throw SimulatedDiskFailure() }) { journal in
+            BackupRestoreService.insert(prepared, in: context, journal: journal)
+        })
+        XCTAssertEqual(Set(bag.resolvedItems.map(\.id)), originalLinks)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Item>()).map(\.id), [original.id])
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Bag>()).map(\.id), [bag.id])
+        XCTAssertFalse(context.hasChanges)
+        XCTAssertEqual(try restore(file, to: nil, in: context), 2)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Item>()).map(\.quantity).sorted(), [0, 2, 3])
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Bag>()).count, 2)
     }
 
     @MainActor

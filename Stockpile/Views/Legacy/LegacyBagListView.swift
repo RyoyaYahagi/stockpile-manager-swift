@@ -258,9 +258,11 @@ struct LegacyBagFormSheet: View {
         isSaving = true
 
         let family = currentFamily
-        guard InventoryStore.change(modelContext, family: family, needsNotificationReschedule: false, changing: {
+        guard InventoryStore.change(modelContext, family: family, needsNotificationReschedule: false, changing: { journal in
             let bag = Bag(name: trimmedName)
-            bag.family = try InventoryStore.familyForAddingBag(in: modelContext, selectedFamily: family)
+            let targetFamily = try InventoryStore.familyForAddingBag(in: modelContext, selectedFamily: family)
+            journal.rememberLinks(targetFamily)
+            bag.family = targetFamily
             modelContext.insert(bag)
         }) else {
             isSaving = false

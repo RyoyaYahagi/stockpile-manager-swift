@@ -250,7 +250,8 @@ struct HomeView: View {
 
     private func useOne(_ item: Item) {
         guard item.quantity > 0 else { return }
-        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(item)
             InventoryStore.useOne(of: item)
         }) else {
             toastMessage = nil

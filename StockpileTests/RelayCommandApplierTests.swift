@@ -80,16 +80,23 @@ struct RelayCommandApplierTests {
             type: RelayCapability.itemAdjustQuantity.rawValue,
             payload: ["id": .string(item.id.uuidString), "delta": .int(-1)], baseUpdatedAt: iso8601(time)
         )
-        let failed = applier.apply(command, family: nil, now: time)
+        let attemptTime = time.addingTimeInterval(30)
+        let failed = applier.apply(command, family: nil, now: attemptTime)
         #expect(failed.status == .error)
         #expect(failed.error?.retryable == true)
         #expect(item.quantity == 3)
+        #expect(item.updatedAt == time)
         #expect(!context.hasChanges)
+        let failedReadback = ModelContext(container)
+        #expect(try failedReadback.fetch(FetchDescriptor<Item>()).first?.quantity == 3)
 
         fail = false
-        let retried = applier.apply(command, family: nil, now: time)
+        let retried = applier.apply(command, family: nil, now: attemptTime)
         #expect(retried.status == .applied)
         #expect(item.quantity == 2)
+        #expect(item.updatedAt == attemptTime)
+        let successReadback = ModelContext(container)
+        #expect(try successReadback.fetch(FetchDescriptor<Item>()).first?.quantity == 2)
     }
 
     // MARK: - item.add

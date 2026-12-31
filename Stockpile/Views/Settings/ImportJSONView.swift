@@ -379,10 +379,17 @@ enum BackupRestoreService {
                                projectedBagCount: scopedBags.count + bagKeys.count - uniqueExistingKeys)
     }
 
-    static func insert(_ prepared: PreparedRestore, in modelContext: ModelContext) {
+    static func insert(
+        _ prepared: PreparedRestore, in modelContext: ModelContext,
+        journal: InventoryStore.RollbackJournal? = nil, insertingFamily: Family? = nil
+    ) {
+        journal?.rememberLinks(prepared.itemFamily)
+        journal?.rememberLinks(prepared.bagFamily)
+        if let insertingFamily { modelContext.insert(insertingFamily) }
         let formatter = BackupJSONCodec.makeDayFormatter()
         var bagCache: [String: Bag] = [:]
         for bag in prepared.existingBags {
+            journal?.rememberLinks(bag)
             if let key = BackupRestorePlanner.bagKey(bag.name), bagCache[key] == nil {
                 bagCache[key] = bag
             }
@@ -730,9 +737,10 @@ struct ImportJSONView: View {
             return
         }
 
-        guard InventoryStore.commit(modelContext, changing: {
-            if insertTargetFamily, let targetFamily { modelContext.insert(targetFamily) }
-            BackupRestoreService.insert(prepared, in: modelContext)
+        guard InventoryStore.commit(modelContext, changing: { journal in
+            // Snapshot inverse links for old rows before inserting anything, including a new family.
+            BackupRestoreService.insert(prepared, in: modelContext, journal: journal,
+                                        insertingFamily: insertTargetFamily ? targetFamily : nil)
         }) else {
             importResult = .error(L10n.string("在庫を保存できませんでした。入力を確認して再試行してください。"))
             return

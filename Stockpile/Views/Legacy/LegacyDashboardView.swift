@@ -445,8 +445,11 @@ struct LegacyDashboardView: View {
     private func moveSelectedItems(to bagId: UUID?) -> Bool {
         let targetBag = scopedBags.first { $0.id == bagId }
         guard bagId == nil || targetBag != nil else { return false }
-        guard InventoryStore.change(modelContext, family: currentFamily, needsNotificationReschedule: false, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, needsNotificationReschedule: false, changing: { journal in
+            journal.rememberLinks(targetBag)
             for item in scopedItems where selectedItems.contains(item.id) {
+                journal.remember(item)
+                journal.rememberLinks(item.bag)
                 item.bag = targetBag
                 item.markUpdated()
             }
@@ -459,8 +462,10 @@ struct LegacyDashboardView: View {
     private func copySelectedItems(to bagId: UUID?) -> Bool {
         let targetBag = scopedBags.first { $0.id == bagId }
         guard bagId == nil || targetBag != nil else { return false }
-        guard InventoryStore.change(modelContext, family: currentFamily, changing: {
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.rememberLinks(targetBag)
             for item in scopedItems where selectedItems.contains(item.id) {
+                journal.rememberLinks(item.family)
                 let newItem = Item(
                     name: item.name,
                     janCode: item.janCode,

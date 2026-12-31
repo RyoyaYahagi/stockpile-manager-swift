@@ -108,23 +108,154 @@ final class InventoryStoreTests: XCTestCase {
         let context = ModelContext(container)
         context.autosaveEnabled = false
         let original = Item(name: "試験用", quantity: 2)
+        original.markUpdated(at: Date(timeIntervalSince1970: 1_800_000_000))
         let originalTimestamp = original.syncTimestamp
         context.insert(original)
         try context.save()
 
         struct SimulatedDiskFailure: Error {}
-        XCTAssertFalse(InventoryStore.commit(context, save: { _ in throw SimulatedDiskFailure() }) {
+        XCTAssertFalse(InventoryStore.commit(context, save: { _ in throw SimulatedDiskFailure() }) { journal in
+            journal.remember(original)
             InventoryStore.useOne(of: original)
         })
         XCTAssertEqual(original.quantity, 2)
         XCTAssertEqual(original.syncTimestamp, originalTimestamp)
+        XCTAssertEqual(original.updatedAt, originalTimestamp)
         XCTAssertFalse(context.hasChanges)
         let priorReadback = try ModelContext(container).fetch(FetchDescriptor<Item>())
         XCTAssertEqual(priorReadback.first?.quantity, 2)
 
-        XCTAssertTrue(InventoryStore.commit(context) { InventoryStore.useOne(of: original) })
+        XCTAssertTrue(InventoryStore.commit(context) { journal in
+            journal.remember(original)
+            InventoryStore.useOne(of: original)
+        })
         let afterReadback = try ModelContext(container).fetch(FetchDescriptor<Item>())
         XCTAssertEqual(afterReadback.first?.quantity, 1)
+        XCTAssertEqual(original.quantity, 1)
+        XCTAssertNotEqual(original.updatedAt, originalTimestamp)
+    }
+
+    @MainActor
+    func testFailedRenewalAndMoveRestoreDateFlagsAndBothBagLinks() throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: Item.self, Bag.self, Family.self, User.self, configurations: config)
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        let source = Bag(name: "元の収納")
+        let destination = Bag(name: "別の収納")
+        let expiry = Date(timeIntervalSince1970: 1_800_000_000)
+        let item = Item(name: "対象", quantity: 2, expiryDate: expiry)
+        item.markUpdated(at: expiry.addingTimeInterval(-123.5))
+        item.notified30 = true
+        item.notified7 = true
+        item.notified1 = true
+        item.bag = source
+        context.insert(source)
+        context.insert(destination)
+        context.insert(item)
+        try context.save()
+        let updatedAt = item.updatedAt
+        let sourceLinks = Set(source.resolvedItems.map(\.id))
+        let destinationLinks = Set(destination.resolvedItems.map(\.id))
+
+        struct SimulatedDiskFailure: Error {}
+        XCTAssertFalse(InventoryStore.commit(context, save: { _ in throw SimulatedDiskFailure() }) { journal in
+            journal.remember(item)
+            journal.rememberLinks(source)
+            journal.rememberLinks(destination)
+            item.bag = destination
+            InventoryStore.renew(item, expiryDate: nil, quantity: 5)
+        })
+        XCTAssertEqual(item.quantity, 2)
+        XCTAssertEqual(item.expiryDate, expiry)
+        XCTAssertEqual(item.updatedAt, updatedAt)
+        XCTAssertTrue(item.notified30 && item.notified7 && item.notified1)
+        XCTAssertEqual(item.bag?.id, source.id)
+        XCTAssertEqual(Set(source.resolvedItems.map(\.id)), sourceLinks)
+        XCTAssertEqual(Set(destination.resolvedItems.map(\.id)), destinationLinks)
+        XCTAssertFalse(context.hasChanges)
+        let readback = ModelContext(container)
+        let saved = try XCTUnwrap(readback.fetch(FetchDescriptor<Item>()).first)
+        XCTAssertEqual(saved.quantity, 2)
+        XCTAssertEqual(saved.expiryDate, expiry)
+        XCTAssertEqual(saved.bag?.id, source.id)
+    }
+
+    @MainActor
+    func testFailedSharedBagDeleteUsesNoLiveCloudKitAndPreservesExistingMarkerAndLinks() throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: Item.self, Bag.self, Family.self, User.self,
+                                           CloudKitDeletionMarker.self, configurations: config)
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        let family = Family(name: "合成共有世帯")
+        family.cloudKitDatabaseScope = .sharedDatabase
+        family.cloudKitZoneName = "fixture"
+        family.cloudKitZoneOwnerName = "fixture"
+        family.cloudKitHasRemoteBaseline = true
+        XCTAssertTrue(family.isCloudKitSharedFamily)
+        let bag = Bag(name: "収納")
+        bag.family = family
+        let item = Item(name: "持ち出し品", quantity: 4)
+        item.family = family
+        item.bag = bag
+        let markerDate = Date(timeIntervalSince1970: 1_600_000_000)
+        let marker = CloudKitDeletionMarker(familyID: family.id, entityType: .bag,
+                                           targetRecordID: bag.id.uuidString,
+                                           deletedAt: markerDate, isPendingUpload: false)
+        context.insert(family)
+        context.insert(bag)
+        context.insert(item)
+        context.insert(marker)
+        try context.save()
+        let id = bag.id
+        let itemUpdatedAt = item.updatedAt
+
+        struct SimulatedDiskFailure: Error {}
+        XCTAssertFalse(InventoryStore.commit(context, save: { _ in throw SimulatedDiskFailure() }) { journal in
+            // Deliberately no injected backend: local-only marker work must not resolve CKContainer.default().
+            try CloudKitFamilySharingService(modelContext: context)
+                .deleteBagLocally(bag, in: family, journal: journal)
+        })
+        XCTAssertEqual(item.bag?.id, id)
+        XCTAssertEqual(item.updatedAt, itemUpdatedAt)
+        XCTAssertEqual(item.quantity, 4)
+        XCTAssertEqual(marker.deletedAt, markerDate)
+        XCTAssertFalse(marker.isPendingUpload)
+        XCTAssertFalse(context.hasChanges)
+        let readback = ModelContext(container)
+        XCTAssertEqual(try readback.fetch(FetchDescriptor<Bag>()).map(\.id), [id])
+        let savedItem = try XCTUnwrap(readback.fetch(FetchDescriptor<Item>()).first)
+        XCTAssertEqual(savedItem.bag?.id, id)
+        let savedMarker = try XCTUnwrap(readback.fetch(FetchDescriptor<CloudKitDeletionMarker>()).first)
+        XCTAssertEqual(savedMarker.deletedAt, markerDate)
+        XCTAssertFalse(savedMarker.isPendingUpload)
+    }
+
+    @MainActor
+    func testCommitDoesNotConsumeOrDiscardAnotherPendingEdit() throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: Item.self, Bag.self, Family.self, User.self, configurations: config)
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        let item = Item(name: "対象", quantity: 2)
+        context.insert(item)
+        try context.save()
+        let pending = Item(name: "別の入力", quantity: 7)
+        context.insert(pending)
+
+        var changed = false
+        XCTAssertFalse(InventoryStore.commit(context) { journal in
+            changed = true
+            journal.remember(item)
+            InventoryStore.useOne(of: item)
+        })
+        XCTAssertFalse(changed)
+        XCTAssertEqual(item.quantity, 2)
+        XCTAssertEqual(pending.quantity, 7)
+        XCTAssertTrue(context.hasChanges)
+        let readback = ModelContext(container)
+        XCTAssertEqual(try readback.fetch(FetchDescriptor<Item>()).map(\.id), [item.id])
     }
 
     @MainActor
