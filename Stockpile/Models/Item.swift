@@ -7,7 +7,7 @@ enum ExpiryStatus: Comparable {
     case imminent      // 7日以内
     case approaching   // 30日以内
     case safe          // 安全
-    case noExpiry      // 期限なし
+    case noExpiry      // 期限未設定
     
     var color: String {
         switch self {
@@ -24,8 +24,8 @@ enum ExpiryStatus: Comparable {
         case .expired: return L10n.string("期限切れ")
         case .imminent: return L10n.string("期限間近")
         case .approaching: return L10n.string("まもなく期限")
-        case .safe: return L10n.string("安全")
-        case .noExpiry: return L10n.string("期限なし")
+        case .safe: return L10n.string("期限まで30日超")
+        case .noExpiry: return L10n.string("期限未設定")
         }
     }
 }
@@ -117,7 +117,7 @@ final class Item {
     /// 期限の表示用文字列
     var expiryDisplayText: String {
         guard let days = daysUntilExpiry else {
-            return L10n.string("期限なし")
+            return L10n.string("期限未設定")
         }
         
         if days < 0 {
@@ -145,5 +145,37 @@ final class Item {
 
     var syncTimestamp: Date {
         updatedAt == .distantPast ? createdAt : updatedAt
+    }
+}
+
+/// A displayed DatePicker date or a scan candidate is never persisted without explicit confirmation.
+struct ItemExpiryDraft {
+    private(set) var confirmedDate: Date?
+    var candidate: Date
+    private(set) var isChoosing = false
+
+    init(existingDate: Date? = nil) {
+        confirmedDate = existingDate
+        candidate = existingDate ?? Date()
+    }
+
+    mutating func propose(_ date: Date? = nil) {
+        candidate = date ?? confirmedDate ?? Date()
+        isChoosing = true
+    }
+
+    mutating func confirm() {
+        guard isChoosing else { return }
+        confirmedDate = candidate
+        isChoosing = false
+    }
+
+    mutating func cancelChoice() {
+        isChoosing = false
+    }
+
+    mutating func clear() {
+        confirmedDate = nil
+        isChoosing = false
     }
 }

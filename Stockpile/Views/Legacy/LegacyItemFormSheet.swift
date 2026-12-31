@@ -27,14 +27,14 @@ struct LegacyItemFormSheet: View {
     
     @State private var name: String = ""
     @State private var quantity: Int = 1
-    @State private var expiryDate: Date = Date()
-    @State private var hasExpiry: Bool = true
+    @State private var expiry = ItemExpiryDraft()
     @State private var janCode: String?
     @State private var selectedBagId: UUID?
     @State private var locationNote: String = ""
     @State private var showOCRCamera = false
     @State private var showBarcodeScanner = false
     @State private var isSaving = false
+    @State private var stockSaveError = false
     
     init(mode: Mode, preselectedBagId: UUID? = nil) {
         self.mode = mode
@@ -43,8 +43,7 @@ struct LegacyItemFormSheet: View {
         if case .edit(let item) = mode {
             _name = State(initialValue: item.name)
             _quantity = State(initialValue: item.quantity)
-            _expiryDate = State(initialValue: item.expiryDate ?? Date())
-            _hasExpiry = State(initialValue: item.expiryDate != nil)
+            _expiry = State(initialValue: ItemExpiryDraft(existingDate: item.expiryDate))
             _janCode = State(initialValue: item.janCode)
             _selectedBagId = State(initialValue: item.bag?.id)
             _locationNote = State(initialValue: item.locationNote ?? "")
@@ -55,7 +54,7 @@ struct LegacyItemFormSheet: View {
     }
     
     private var isValid: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && quantity > 0
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && quantity > 0 && !expiry.isChoosing
     }
 
     private var currentFamily: Family? {
@@ -140,26 +139,17 @@ struct LegacyItemFormSheet: View {
                 
                 // 賞味期限
                 Section {
-                    Toggle("賞味期限を設定", isOn: $hasExpiry)
-                    
-                    if hasExpiry {
-                        DatePicker(
-                            "賞味期限",
-                            selection: $expiryDate,
-                            displayedComponents: .date
-                        )
-                        
-                        Button {
-                            openOCRCamera()
-                        } label: {
-                            Label("カメラで読み取り", systemImage: "camera")
-                        }
+                    ItemExpiryEditor(draft: $expiry)
 
-                        if let ocrQuotaText {
-                            Text(ocrQuotaText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    Button {
+                        openOCRCamera()
+                    } label: {
+                        Label("カメラで読み取り", systemImage: "camera")
+                    }
+                    if let ocrQuotaText {
+                        Text(ocrQuotaText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 } header: {
                     Text("賞味期限")
@@ -183,6 +173,9 @@ struct LegacyItemFormSheet: View {
             .navigationTitle(mode.title)
             .navigationBarTitleDisplayMode(.inline)
             .localizedRefresh()
+            .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+                Button("閉じる", role: .cancel) {}
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") {
@@ -202,8 +195,7 @@ struct LegacyItemFormSheet: View {
             .sheet(isPresented: $showOCRCamera) {
                 OCRCameraView { detectedDate in
                     if let date = detectedDate {
-                        expiryDate = date
-                        hasExpiry = true
+                        expiry.propose(date)
                     }
                 }
             }
@@ -219,7 +211,7 @@ struct LegacyItemFormSheet: View {
     }
     
     private func save() {
-        guard !isSaving else { return }
+        guard !isSaving, isValid else { return }
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNote = locationNote.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -232,56 +224,41 @@ struct LegacyItemFormSheet: View {
         let selectedBag = scopedBags.first { $0.id == selectedBagId }
         let family = currentFamily
         
-        switch mode {
-        case .add:
-            let newItem = Item(
-                name: trimmedName,
-                janCode: normalizedJANCode,
-                quantity: quantity,
-                expiryDate: hasExpiry ? expiryDate : nil,
-                locationNote: trimmedNote.isEmpty ? nil : trimmedNote
-            )
-            newItem.bag = selectedBag
-            newItem.family = family
-            modelContext.insert(newItem)
-            
-        case .edit(let item):
-            item.name = trimmedName
-            item.janCode = normalizedJANCode
-            item.quantity = quantity
-            item.expiryDate = hasExpiry ? expiryDate : nil
-            item.locationNote = trimmedNote.isEmpty ? nil : trimmedNote
-            item.bag = selectedBag
-            if item.family == nil {
-                item.family = family
+        guard InventoryStore.change(modelContext, family: family, changing: { journal in
+            switch mode {
+            case .add:
+                let newItem = Item(
+                    name: trimmedName,
+                    janCode: normalizedJANCode,
+                    quantity: quantity,
+                    expiryDate: expiry.confirmedDate,
+                    locationNote: trimmedNote.isEmpty ? nil : trimmedNote
+                )
+                let targetFamily = try InventoryStore.familyForAddingItem(in: modelContext, selectedFamily: family)
+                journal.rememberLinks(selectedBag)
+                journal.rememberLinks(targetFamily)
+                newItem.bag = selectedBag
+                newItem.family = targetFamily
+                modelContext.insert(newItem)
+
+            case .edit(let item):
+                journal.remember(item)
+                journal.rememberLinks(item.bag)
+                journal.rememberLinks(selectedBag)
+                item.name = trimmedName
+                item.janCode = normalizedJANCode
+                item.quantity = quantity
+                item.expiryDate = expiry.confirmedDate
+                item.locationNote = trimmedNote.isEmpty ? nil : trimmedNote
+                item.bag = selectedBag
+                item.markUpdated()
             }
-            item.markUpdated()
-        }
-        
-        do {
-            try modelContext.save()
-        } catch {
+        }) else {
             isSaving = false
-            #if DEBUG
-            print("ローカル保存に失敗: \(error)")
-            #endif
+            stockSaveError = true
             return
         }
-        
-        NotificationManager.shared.requestReschedule(using: modelContext)
-        if let family {
-            Task {
-            do {
-                let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                try await sharingService.syncFamilyDataToCloudKit(for: family)
-            } catch {
-                #if DEBUG
-                print("CloudKit同期に失敗: \(error)")
-                #endif
-            }
-        }
-        }
-        
+
         dismiss()
     }
 

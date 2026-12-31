@@ -31,7 +31,7 @@ final class RelayCommandApplier {
 
     private let modelContext: ModelContext
     private let idempotencyStore: RelayIdempotencyStore
-    private let saveHandler: @MainActor (ModelContext, Family?) -> Bool
+    private let saveHandler: (@MainActor (ModelContext, Family?) -> Bool)?
 
     init(
         modelContext: ModelContext,
@@ -40,9 +40,7 @@ final class RelayCommandApplier {
     ) {
         self.modelContext = modelContext
         self.idempotencyStore = idempotencyStore
-        self.saveHandler = saveHandler ?? { context, family in
-            InventoryStore.saveAndSync(context, family: family)
-        }
+        self.saveHandler = saveHandler
     }
 
     /// コマンド封筒を検証し、SwiftData モデルへ適用して確定結果を返す。
@@ -96,6 +94,12 @@ final class RelayCommandApplier {
             return finalize(result, key: idempotencyKey, payloadHash: payloadHash, at: now)
         }
 
+        // Do not let a relay command commit another operation's unsaved data.
+        modelContext.processPendingChanges()
+        guard !modelContext.hasChanges else {
+            return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
+        }
+
         // 3. 操作種別ディスパッチ（全10操作）
         let result: RelayCommandResult
         switch envelope.type {
@@ -132,6 +136,24 @@ final class RelayCommandApplier {
 
         // 4. 確定結果を冪等ストアへ記録して返却
         return finalize(result, key: idempotencyKey, payloadHash: payloadHash, at: now)
+    }
+
+    private struct SaveRejected: Error {}
+
+    private func commitMutation(
+        family: Family?, changing: (InventoryStore.RollbackJournal) -> Void
+    ) -> Bool {
+        guard InventoryStore.commit(modelContext, save: { context in
+            if let saveHandler {
+                guard saveHandler(context, family) else { throw SaveRejected() }
+            } else {
+                try context.save()
+            }
+        }, changing: changing) else { return false }
+        if saveHandler == nil {
+            InventoryStore.afterLocalSave(modelContext, families: family.map { [$0] } ?? [])
+        }
+        return true
     }
 
     // MARK: - Item Operations
@@ -302,13 +324,15 @@ final class RelayCommandApplier {
             category: categoryRaw,
             customCategoryId: customCategoryId
         )
-        item.family = family
-        item.bag = resolvedBag
-        item.createdAt = now
-        item.markUpdated(at: now)
-        modelContext.insert(item)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.rememberLinks(family)
+            journal.rememberLinks(resolvedBag)
+            item.family = family
+            item.bag = resolvedBag
+            item.createdAt = now
+            item.markUpdated(at: now)
+            modelContext.insert(item)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -538,54 +562,57 @@ final class RelayCommandApplier {
             }
         }
 
-        if let namePatch {
-            item.name = namePatch
-        }
-        if let quantityPatch {
-            item.quantity = quantityPatch
-        }
-        switch janCodePatch {
-        case .unchanged: break
-        case .clear: item.janCode = nil
-        case .set(let value): item.janCode = value
-        }
-        switch locationNotePatch {
-        case .unchanged: break
-        case .clear: item.locationNote = nil
-        case .set(let value): item.locationNote = value
-        }
-        switch expiryDatePatch {
-        case .unchanged: break
-        case .clear:
-            item.expiryDate = nil
-            item.notified30 = false
-            item.notified7 = false
-            item.notified1 = false
-        case .set(let value):
-            item.expiryDate = value
-            item.notified30 = false
-            item.notified7 = false
-            item.notified1 = false
-        }
-        switch categoryPatch {
-        case .unchanged: break
-        case .clear: item.category = nil
-        case .set(let value): item.category = value.rawValue
-        }
-        switch bagIdPatch {
-        case .unchanged: break
-        case .clear: item.bag = nil
-        case .set: item.bag = resolvedBagToSet
-        }
-        switch customCategoryIdPatch {
-        case .unchanged: break
-        case .clear: item.customCategoryId = nil
-        case .set(let value): item.customCategoryId = value
-        }
+        guard commitMutation(family: family, changing: { journal in
+            journal.remember(item)
+            journal.rememberLinks(item.bag)
+            journal.rememberLinks(resolvedBagToSet)
+            if let namePatch {
+                item.name = namePatch
+            }
+            if let quantityPatch {
+                item.quantity = quantityPatch
+            }
+            switch janCodePatch {
+            case .unchanged: break
+            case .clear: item.janCode = nil
+            case .set(let value): item.janCode = value
+            }
+            switch locationNotePatch {
+            case .unchanged: break
+            case .clear: item.locationNote = nil
+            case .set(let value): item.locationNote = value
+            }
+            switch expiryDatePatch {
+            case .unchanged: break
+            case .clear:
+                item.expiryDate = nil
+                item.notified30 = false
+                item.notified7 = false
+                item.notified1 = false
+            case .set(let value):
+                item.expiryDate = value
+                item.notified30 = false
+                item.notified7 = false
+                item.notified1 = false
+            }
+            switch categoryPatch {
+            case .unchanged: break
+            case .clear: item.category = nil
+            case .set(let value): item.category = value.rawValue
+            }
+            switch bagIdPatch {
+            case .unchanged: break
+            case .clear: item.bag = nil
+            case .set: item.bag = resolvedBagToSet
+            }
+            switch customCategoryIdPatch {
+            case .unchanged: break
+            case .clear: item.customCategoryId = nil
+            case .set(let value): item.customCategoryId = value
+            }
 
-        item.markUpdated(at: now)
-
-        guard saveHandler(modelContext, family) else {
+            item.markUpdated(at: now)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -674,10 +701,11 @@ final class RelayCommandApplier {
             )
         }
 
-        item.quantity = newQuantity
-        item.markUpdated(at: now)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.remember(item)
+            item.quantity = newQuantity
+            item.markUpdated(at: now)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -743,9 +771,10 @@ final class RelayCommandApplier {
             )
         }
 
-        TrashRetentionService.moveToTrash(item, now: now)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.remember(item)
+            TrashRetentionService.moveToTrash(item, now: now)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -792,12 +821,13 @@ final class RelayCommandApplier {
         }
 
         let bag = Bag(name: name)
-        bag.family = family
-        bag.createdAt = now
-        bag.markUpdated(at: now)
-        modelContext.insert(bag)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.rememberLinks(family)
+            bag.family = family
+            bag.createdAt = now
+            bag.markUpdated(at: now)
+            modelContext.insert(bag)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -874,10 +904,11 @@ final class RelayCommandApplier {
             )
         }
 
-        bag.name = newName
-        bag.markUpdated(at: now)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.remember(bag)
+            bag.name = newName
+            bag.markUpdated(at: now)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -956,9 +987,10 @@ final class RelayCommandApplier {
             )
         }
 
-        TrashRetentionService.moveToTrash(bag, now: now)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.remember(bag)
+            TrashRetentionService.moveToTrash(bag, now: now)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -1031,11 +1063,11 @@ final class RelayCommandApplier {
         }
 
         let category = CustomCategory(name: name, icon: icon, family: family)
-        category.createdAt = now
-        category.markUpdated(at: now)
-        modelContext.insert(category)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { _ in
+            category.createdAt = now
+            category.markUpdated(at: now)
+            modelContext.insert(category)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -1123,10 +1155,11 @@ final class RelayCommandApplier {
             )
         }
 
-        category.name = newName
-        category.markUpdated(at: now)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.remember(category)
+            category.name = newName
+            category.markUpdated(at: now)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 
@@ -1206,9 +1239,10 @@ final class RelayCommandApplier {
             )
         }
 
-        TrashRetentionService.moveToTrash(category, now: now)
-
-        guard saveHandler(modelContext, family) else {
+        guard commitMutation(family: family, changing: { journal in
+            journal.remember(category)
+            TrashRetentionService.moveToTrash(category, now: now)
+        }) else {
             return makeSaveFailureResult(envelope: envelope, idempotencyKey: idempotencyKey, now: now)
         }
 

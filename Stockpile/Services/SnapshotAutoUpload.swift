@@ -27,6 +27,7 @@ enum SnapshotFingerprint {
 
 enum SnapshotAutoUploadPolicy {
   static func shouldUpload(
+    killSwitchEnabled: Bool = false,
     isLinkEnabled: Bool,
     isAutoUploadEnabled: Bool,
     endpoint: URL?,
@@ -34,7 +35,7 @@ enum SnapshotAutoUploadPolicy {
     fingerprint: String,
     lastUploadedFingerprint: String?
   ) -> Bool {
-    guard isLinkEnabled, isAutoUploadEnabled else { return false }
+    guard !killSwitchEnabled, isLinkEnabled, isAutoUploadEnabled else { return false }
     guard endpoint != nil, hasWriteToken else { return false }
     guard !fingerprint.isEmpty else { return false }
     return fingerprint != lastUploadedFingerprint
@@ -58,17 +59,21 @@ enum SnapshotAutoUploader {
   }
 
   /// 選択中の送信先に応じて振り分ける（G-04）
-  static func uploadIfNeeded(items: [Item], familyName: String?) async -> Result {
+  static func uploadIfNeeded(
+    items: [Item], familyName: String?, permit: LegacySnapshotSendGate.Permit
+  ) async -> Result {
+    guard (try? LegacySnapshotSendGate.require(permit)) != nil else { return .skipped }
     switch SnapshotLinkSettings.destination {
     case .customURL:
-      return await uploadToCustomURLIfNeeded(items: items, familyName: familyName)
+      return await uploadToCustomURLIfNeeded(items: items, familyName: familyName, permit: permit)
     case .googleDrive:
-      return await uploadToDriveIfNeeded(items: items, familyName: familyName)
+      return await uploadToDriveIfNeeded(items: items, familyName: familyName, permit: permit)
     }
   }
 
-  private static func uploadToCustomURLIfNeeded(items: [Item], familyName: String?) async
-    -> Result
+  private static func uploadToCustomURLIfNeeded(
+    items: [Item], familyName: String?, permit: LegacySnapshotSendGate.Permit
+  ) async -> Result
   {
     let fingerprint = SnapshotFingerprint.compute(items: items, familyName: familyName)
     let endpoint = SnapshotLinkSettings.validatedEndpoint(
@@ -77,6 +82,7 @@ enum SnapshotAutoUploader {
 
     guard
       SnapshotAutoUploadPolicy.shouldUpload(
+        killSwitchEnabled: RelayPermissionStore.shared.killSwitchEnabled,
         isLinkEnabled: SnapshotLinkSettings.isEnabled,
         isAutoUploadEnabled: SnapshotLinkSettings.autoUploadEnabled,
         endpoint: endpoint,
@@ -90,17 +96,20 @@ enum SnapshotAutoUploader {
 
     do {
       let data = try SnapshotBuilder.makeJSONData(items: items, familyName: familyName)
-      _ = try await SnapshotUploader.upload(data: data, endpoint: endpoint, writeToken: token)
+      _ = try await SnapshotUploader.upload(data: data, endpoint: endpoint, writeToken: token, permit: permit)
+      try LegacySnapshotSendGate.require(permit)
       SnapshotLinkSettings.setLastUploadedFingerprint(fingerprint, for: .customURL)
       SnapshotLinkSettings.setLastSentAt(Date(), for: .customURL)
       return .uploaded(itemCount: items.count)
     } catch {
+      if (try? LegacySnapshotSendGate.require(permit)) == nil { return .skipped }
       return .failed
     }
   }
 
-  private static func uploadToDriveIfNeeded(items: [Item], familyName: String?) async
-    -> Result
+  private static func uploadToDriveIfNeeded(
+    items: [Item], familyName: String?, permit: LegacySnapshotSendGate.Permit
+  ) async -> Result
   {
     guard SnapshotLinkSettings.isEnabled, SnapshotLinkSettings.autoUploadEnabled else {
       return .skipped
@@ -116,11 +125,13 @@ enum SnapshotAutoUploader {
     do {
       let data = try SnapshotBuilder.makeJSONData(items: items, familyName: familyName)
       // GIDGoogleUser は Sendable ではないため、値を持ち回らずマネージャ経由で送信する
-      try await GoogleDriveLinkManager.shared.uploadSnapshot(data: data)
+      try await GoogleDriveLinkManager.shared.uploadSnapshot(data: data, permit: permit)
+      try LegacySnapshotSendGate.require(permit)
       SnapshotLinkSettings.setLastUploadedFingerprint(fingerprint, for: .googleDrive)
       SnapshotLinkSettings.setLastSentAt(Date(), for: .googleDrive)
       return .uploaded(itemCount: items.count)
     } catch {
+      if (try? LegacySnapshotSendGate.require(permit)) == nil { return .skipped }
       return .failed
     }
   }

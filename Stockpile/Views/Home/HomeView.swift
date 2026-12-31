@@ -1,19 +1,18 @@
 import SwiftUI
 import SwiftData
 
-/// ホーム: 備えの安心度と、いま対応が必要な備蓄
+/// ホーム: 登録した備蓄の期限と品ぞろえ
 struct HomeView: View {
     /// このタブが表示されているか。非表示の間は重い派生データを作り直さない
     let isActive: Bool
 
     @Environment(\.modelContext) private var modelContext
     @Environment(Router.self) private var router
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Query(sort: \Item.expiryDate) private var items: [Item]
     @Query(sort: \Family.createdAt, order: .reverse) private var families: [Family]
 
-    @State private var displayedPercent = 0
+    @State private var stockSaveError = false
     @State private var toastMessage: String?
     @State private var toastToken = UUID()
     @State private var derivedCache = HomeDerivedCache()
@@ -30,7 +29,6 @@ struct HomeView: View {
         let derived = derivedCache.derived(for: scopedItems, isActive: isActive)
         let items = derived.items
         let attention = derived.attention
-        let readinessPercent = derived.readiness.percent
 
         TutorialScrollReader {
         ScrollView {
@@ -93,11 +91,13 @@ struct HomeView: View {
         }
         .task(id: toastToken) {
             guard toastMessage != nil else { return }
-            try? await Task.sleep(for: .seconds(2.4))
+            do { try await Task.sleep(for: .seconds(2.4)) } catch { return }
+            guard !Task.isCancelled else { return }
             withAnimation(AppTheme.popAnimation) { toastMessage = nil }
         }
-        .onAppear { animatePercent(to: readinessPercent) }
-        .onChange(of: readinessPercent) { _, newValue in animatePercent(to: newValue) }
+        .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+            Button("閉じる", role: .cancel) {}
+        }
     }
 
     // MARK: - Sections
@@ -135,31 +135,35 @@ struct HomeView: View {
 
     private func readinessCard(readiness: InventoryStore.Readiness, attentionCount: Int) -> some View {
         let essentialCount = InventoryStore.essentialCategories.count
-        return HStack(spacing: 20) {
-            ReadinessRing(percent: displayedPercent)
-                .frame(width: 116, height: 116)
-
-            VStack(alignment: .leading, spacing: 6) {
-                readinessRow(
-                    title: "期限に余裕がある備蓄",
-                    value: L10n.format("%@品目のうち %@品目", String(readiness.itemCount), String(readiness.readyCount))
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("期限と品ぞろえ")
+                .font(.headline)
+                .foregroundStyle(AppTheme.ink)
+            readinessRow(
+                title: "期限まで30日超の備蓄（在庫あり）",
+                value: L10n.format("%@品目のうち %@品目", String(readiness.itemCount), String(readiness.datedReadyCount))
+            )
+            readinessRow(
+                title: "在庫がある主なジャンル",
+                value: L10n.format(
+                    "%@種類のうち %@種類",
+                    String(essentialCount),
+                    String(readiness.coveredCategories.count)
                 )
-                readinessRow(
-                    title: "必要なジャンル",
-                    value: L10n.format(
-                        "%@種類のうち %@種類",
-                        String(essentialCount),
-                        String(readiness.coveredCategories.count)
-                    )
-                )
-                Text(readinessHint(readiness, attentionCount: attentionCount))
+            )
+            if let hint = readinessHint(readiness, attentionCount: attentionCount) {
+                Text(hint)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("飲料水などの必要量は、この表示では確認できません。")
                 .font(.footnote)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 4)
-            }
-            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
         .cardSurface()
         .accessibilityElement(children: .combine)
@@ -177,7 +181,7 @@ struct HomeView: View {
     }
 
     /// 足りないジャンルを先に伝え、次に期限の近い品を伝える
-    private func readinessHint(_ readiness: InventoryStore.Readiness, attentionCount: Int) -> String {
+    private func readinessHint(_ readiness: InventoryStore.Readiness, attentionCount: Int) -> String? {
         if !readiness.missingCategories.isEmpty {
             let names = readiness.missingCategories
                 .map(\.displayName)
@@ -185,9 +189,9 @@ struct HomeView: View {
             return L10n.format("%@がまだありません。", names)
         }
         if attentionCount > 0 {
-            return L10n.format("期限が近い%@品を入れ替えると、安心度が上がります。", String(attentionCount))
+            return L10n.format("期限が近いか、期限切れの品が%@件あります。", String(attentionCount))
         }
-        return L10n.string("すべての備蓄に余裕があります。")
+        return nil
     }
 
     private var allClearCard: some View {
@@ -197,7 +201,7 @@ struct HomeView: View {
                 .foregroundStyle(AppTheme.accentInk)
                 .frame(width: 44, height: 44)
                 .background(AppTheme.accentSoft, in: Circle())
-            Text("対応が必要な備蓄はありません。")
+            Text("期限が近い品・期限切れの品はありません（期限未設定は対象外）。")
                 .font(.subheadline)
                 .foregroundStyle(AppTheme.ink)
             Spacer(minLength: 0)
@@ -245,8 +249,16 @@ struct HomeView: View {
     // MARK: - Actions
 
     private func useOne(_ item: Item) {
-        InventoryStore.useOne(of: item)
-        InventoryStore.saveAndSync(modelContext, family: currentFamily)
+        guard item.quantity > 0 else { return }
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(item)
+            InventoryStore.useOne(of: item)
+        }) else {
+            toastMessage = nil
+            toastToken = UUID()
+            stockSaveError = true
+            return
+        }
         showToast(L10n.format("「%@」を1つ減らしました", item.name))
     }
 
@@ -257,51 +269,9 @@ struct HomeView: View {
         toastToken = UUID()
     }
 
-    private func animatePercent(to target: Int) {
-        if reduceMotion {
-            displayedPercent = target
-        } else {
-            withAnimation(AppTheme.countAnimation) {
-                displayedPercent = target
-            }
-        }
-    }
 }
 
 // MARK: - Components
-
-/// 安心度リング（カウントアップ＋円形進捗）
-private struct ReadinessRing: View {
-    let percent: Int
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(AppTheme.ink.opacity(0.07), lineWidth: 12)
-            Circle()
-                .trim(from: 0, to: CGFloat(percent) / 100)
-                .stroke(AppTheme.accent, style: StrokeStyle(lineWidth: 12, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            VStack(spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text("\(percent)")
-                        .font(.system(size: 32, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .contentTransition(.numericText(value: Double(percent)))
-                    Text("%")
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
-                }
-                .foregroundStyle(AppTheme.ink)
-                Text("安心度")
-                    .font(.caption2)
-                    .foregroundStyle(AppTheme.inkSecondary)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("安心度"))
-        .accessibilityValue(Text("\(percent)%"))
-    }
-}
 
 /// いま対応が必要な備蓄のカード
 private struct AttentionCard: View {

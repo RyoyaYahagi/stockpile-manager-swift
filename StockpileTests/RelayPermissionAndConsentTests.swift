@@ -35,6 +35,38 @@ struct RelayPermissionAndConsentTests {
     }
 
     @Test
+    func emergencyStopRejectsLegacySendAndInvalidatesDebounceAcrossRestartAndResume() throws {
+        let defaults = makeIsolatedDefaults()
+        let key = "test.perm.legacy.sendgate"
+        var cancellations = 0
+        let store = RelayPermissionStore(userDefaults: defaults, keyPrefix: key,
+                                         onEmergencyStop: { cancellations += 1 })
+        let pending = try #require(LegacySnapshotSendGate.begin(using: store))
+        try LegacySnapshotSendGate.require(pending, using: store)
+
+        store.setKillSwitch(true)
+        #expect(cancellations == 1)
+        #expect(LegacySnapshotSendGate.begin(using: store) == nil)
+        #expect(throws: LegacySnapshotSendGate.Stop.self) {
+            try LegacySnapshotSendGate.require(pending, using: store)
+        }
+        let restarted = RelayPermissionStore(userDefaults: defaults, keyPrefix: key)
+        #expect(LegacySnapshotSendGate.begin(using: restarted) == nil)
+        #expect(!SnapshotAutoUploadPolicy.shouldUpload(killSwitchEnabled: true, isLinkEnabled: true,
+                                                     isAutoUploadEnabled: true,
+                                                     endpoint: URL(string: "https://example.invalid/"),
+                                                     hasWriteToken: true, fingerprint: "changed",
+                                                     lastUploadedFingerprint: nil))
+
+        store.setKillSwitch(false)
+        #expect(throws: LegacySnapshotSendGate.Stop.self) {
+            try LegacySnapshotSendGate.require(pending, using: store)
+        }
+        let fresh = try #require(LegacySnapshotSendGate.begin(using: store))
+        try LegacySnapshotSendGate.require(fresh, using: store)
+    }
+
+    @Test
     func allFifteenCapabilitiesDefaultToDenied() {
         let defaults = makeIsolatedDefaults()
         let store = RelayPermissionStore(userDefaults: defaults, keyPrefix: "test.perm.default")

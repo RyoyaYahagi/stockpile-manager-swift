@@ -238,6 +238,17 @@ enum SnapshotLinkKeychain {
     SecItemAdd(attributes as CFDictionary, nil)
   }
 
+  /// Only the exact legacy snapshot write token. Item-not-found is already removed.
+  static func deleteWriteToken() -> Bool {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
+  }
+
   static func readWriteToken() -> String? {
     var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
@@ -287,9 +298,67 @@ enum SnapshotUploadError: Error, LocalizedError {
   }
 }
 
+/// MCP の停止世代を旧Museの自動・手動送信にも適用する。
+/// 停止をまたいだ再開で、古い送信（デバウンス・Googleの途中手順）を再開させない。
+@MainActor
+enum LegacySnapshotSendGate {
+  struct Permit: Sendable {
+    fileprivate let generation: UUID
+    fileprivate let revokeGeneration: UUID
+  }
+
+  enum Stop: Error, LocalizedError {
+    case stopped
+    var errorDescription: String? { L10n.string("外部連携の緊急停止により送信を中止しました") }
+  }
+
+  private static var pending: [UUID: Task<(Data, URLResponse), Error>] = [:]
+  private static var revokeGeneration = UUID()
+
+  static func begin(using permissions: RelayPermissionStore = .shared) -> Permit? {
+    guard !permissions.killSwitchEnabled else { return nil }
+    return Permit(generation: permissions.legacySendGeneration, revokeGeneration: revokeGeneration)
+  }
+
+  static func require(_ permit: Permit, using permissions: RelayPermissionStore = .shared) throws {
+    try Task.checkCancellation()
+    guard !permissions.killSwitchEnabled, permit.generation == permissions.legacySendGeneration,
+          permit.revokeGeneration == revokeGeneration else {
+      throw Stop.stopped
+    }
+  }
+
+  static func cancelPendingRequests() {
+    revokeGeneration = UUID()
+    // Already delivered data cannot be recalled by cancelling a local HTTP task.
+    for request in pending.values { request.cancel() }
+  }
+
+  static func data(for request: URLRequest, permit: Permit) async throws -> (Data, URLResponse) {
+    try require(permit)
+    let id = UUID()
+    let task = Task {
+      try require(permit)
+      return try await URLSession.shared.data(for: request)
+    }
+    pending[id] = task
+    defer { pending.removeValue(forKey: id) }
+    let result = try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
+    try require(permit)
+    return result
+  }
+}
+
+@MainActor
 enum SnapshotUploader {
   /// スナップショットを PUT で送信する。成功時はサーバーの応答JSONを返す。
-  static func upload(data: Data, endpoint: URL, writeToken: String) async throws -> [String: Any] {
+  static func upload(
+    data: Data, endpoint: URL, writeToken: String, permit: LegacySnapshotSendGate.Permit
+  ) async throws -> [String: Any] {
     var request = URLRequest(url: endpoint)
     request.httpMethod = "PUT"
     request.setValue("Bearer \(writeToken)", forHTTPHeaderField: "Authorization")
@@ -299,8 +368,11 @@ enum SnapshotUploader {
     let responseData: Data
     let response: URLResponse
     do {
-      (responseData, response) = try await URLSession.shared.data(for: request)
+      (responseData, response) = try await LegacySnapshotSendGate.data(for: request, permit: permit)
+    } catch is LegacySnapshotSendGate.Stop {
+      throw LegacySnapshotSendGate.Stop.stopped
     } catch {
+      try LegacySnapshotSendGate.require(permit)
       throw SnapshotUploadError.network(error)
     }
 

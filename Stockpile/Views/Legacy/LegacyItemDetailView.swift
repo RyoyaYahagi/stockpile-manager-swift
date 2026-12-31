@@ -9,6 +9,7 @@ struct LegacyItemDetailView: View {
     @Bindable var item: Item
     
     @State private var showDeleteConfirmation = false
+    @State private var stockSaveError = false
 
     private var currentFamily: Family? {
         CurrentFamilyResolver.currentFamily(from: families)
@@ -122,57 +123,19 @@ struct LegacyItemDetailView: View {
         .navigationBarTitleDisplayMode(.large)
         .alert("この備蓄品を削除しますか？", isPresented: $showDeleteConfirmation) {
             Button("削除", role: .destructive) {
-                let deletedItemInfo = LegacyDeletedItemInfo(
-                    id: item.id,
-                    name: item.name,
-                    janCode: item.janCode,
-                    quantity: item.quantity,
-                    expiryDate: item.expiryDate,
-                    locationNote: item.locationNote,
-                    category: item.category,
-                    bagId: item.bag?.id
-                )
-                do {
-                    let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                    try sharingService.deleteItemLocally(item, in: currentFamily)
-                } catch {
-                    #if DEBUG
-                    print("ローカル削除に失敗: \(error)")
-                    #endif
+                guard let snapshots = InventoryStore.deleteItems([item], in: modelContext, family: currentFamily) else {
+                    stockSaveError = true
                     return
-                }
-                do {
-                    try modelContext.save()
-                } catch {
-                    #if DEBUG
-                    print("ローカル保存に失敗: \(error)")
-                    #endif
-                    return
-                }
-                NotificationManager.shared.requestReschedule(using: modelContext)
-                if let family = currentFamily {
-                    Task {
-                        do {
-                            let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                            try await sharingService.syncFamilyDataToCloudKit(for: family)
-                        } catch {
-                            #if DEBUG
-                            print("CloudKit同期に失敗: \(error)")
-                            #endif
-                        }
-                    }
                 }
                 router.pop()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    NotificationCenter.default.post(
-                        name: .didDeleteItems,
-                        object: [deletedItemInfo]
-                    )
-                }
+                NotificationCenter.default.post(name: .didDeleteItems, object: snapshots)
             }
             Button("キャンセル", role: .cancel) {}
         } message: {
-            Text("削除した備蓄品は元に戻せません。")
+            Text("削除直後は「元に戻す」で取り消せます。")
+        }
+        .alert("在庫を保存できませんでした。入力を確認して再試行してください。", isPresented: $stockSaveError) {
+            Button("閉じる", role: .cancel) {}
         }
     }
     

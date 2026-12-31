@@ -182,7 +182,11 @@ final class CloudKitFamilySharingService {
     private static let sharedAccessRevocationTracker = SharedAccessRevocationTracker()
     private let logger = Logger(subsystem: "com.stockpile-manager.app", category: "CloudKitSharing")
     private let modelContext: ModelContext
-    private let backend: any CloudKitFamilySharingBackend
+    // Local deletion markers and Undo do not require an iCloud entitlement or container.
+    // Resolve the live backend only when a method actually performs a CloudKit operation.
+    private let injectedBackend: (any CloudKitFamilySharingBackend)?
+    private lazy var backend: any CloudKitFamilySharingBackend =
+        injectedBackend ?? DefaultCloudKitFamilySharingBackend(container: .default())
     private let sharePreparationVerificationPolicy: SharePreparationVerificationPolicy
     private let sharePreparationRuntime: CloudKitSharePreparationRuntime
 
@@ -193,7 +197,7 @@ final class CloudKitFamilySharingService {
         sharePreparationRuntime: CloudKitSharePreparationRuntime = .live()
     ) {
         self.modelContext = modelContext
-        self.backend = backend ?? DefaultCloudKitFamilySharingBackend(container: .default())
+        self.injectedBackend = backend
         self.sharePreparationVerificationPolicy = sharePreparationVerificationPolicy
         self.sharePreparationRuntime = sharePreparationRuntime
     }
@@ -705,14 +709,21 @@ final class CloudKitFamilySharingService {
         }
     }
 
-    func deleteItemLocally(_ item: Item, in family: Family?) throws {
-        try deleteItemsLocally([item], in: family)
+    func deleteItemLocally(
+        _ item: Item, in family: Family?, journal: InventoryStore.RollbackJournal? = nil
+    ) throws {
+        try deleteItemsLocally([item], in: family, journal: journal)
     }
 
-    func deleteItemsLocally(_ items: [Item], in family: Family?) throws {
+    func deleteItemsLocally(
+        _ items: [Item], in family: Family?, journal: InventoryStore.RollbackJournal? = nil
+    ) throws {
         let deletedAt = Date()
 
         for item in items {
+            journal?.remember(item)
+            journal?.rememberLinks(item.family)
+            journal?.rememberLinks(item.bag)
             let targetFamily = family ?? item.family
             if let targetFamily, targetFamily.isCloudKitSharedFamily {
                 try upsertLocalDeletionMarker(
@@ -720,18 +731,24 @@ final class CloudKitFamilySharingService {
                     entityType: .item,
                     targetRecordID: item.id.uuidString,
                     deletedAt: deletedAt,
-                    isPendingUpload: true
+                    isPendingUpload: true, journal: journal
                 )
             }
             modelContext.delete(item)
         }
     }
 
-    func deleteBagLocally(_ bag: Bag, in family: Family?) throws {
+    func deleteBagLocally(
+        _ bag: Bag, in family: Family?, journal: InventoryStore.RollbackJournal? = nil
+    ) throws {
+        journal?.remember(bag)
+        journal?.rememberLinks(bag)
+        journal?.rememberLinks(bag.family)
         let deletedAt = Date()
         let linkedItems = bag.resolvedItems
 
         for item in linkedItems {
+            journal?.remember(item)
             item.bag = nil
             item.markUpdated(at: deletedAt)
         }
@@ -743,7 +760,7 @@ final class CloudKitFamilySharingService {
                 entityType: .bag,
                 targetRecordID: bag.id.uuidString,
                 deletedAt: deletedAt,
-                isPendingUpload: true
+                isPendingUpload: true, journal: journal
             )
         }
 
@@ -2175,7 +2192,8 @@ final class CloudKitFamilySharingService {
         entityType: CloudKitDeletionMarkerEntityType,
         targetRecordID: String,
         deletedAt: Date,
-        isPendingUpload: Bool
+        isPendingUpload: Bool,
+        journal: InventoryStore.RollbackJournal? = nil
     ) throws {
         let entityTypeRawValue = entityType.rawValue
         let descriptor = FetchDescriptor<CloudKitDeletionMarker>(
@@ -2186,6 +2204,7 @@ final class CloudKitFamilySharingService {
             }
         )
         let existingMarkers = try modelContext.fetch(descriptor)
+        if let existing = existingMarkers.first { journal?.remember(existing) }
 
         let marker = existingMarkers.first ?? {
             let newMarker = CloudKitDeletionMarker(

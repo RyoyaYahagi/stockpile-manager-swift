@@ -29,8 +29,7 @@ struct ItemFormSheet: View {
 
     @State private var name: String = ""
     @State private var quantity: Int = 1
-    @State private var expiryDate: Date = Date()
-    @State private var hasExpiry: Bool = true
+    @State private var expiry = ItemExpiryDraft()
     @State private var janCode: String?
     @State private var selectedBagId: UUID?
     @State private var locationNote: String = ""
@@ -65,8 +64,7 @@ struct ItemFormSheet: View {
         if case .edit(let item) = mode {
             _name = State(initialValue: item.name)
             _quantity = State(initialValue: item.quantity)
-            _expiryDate = State(initialValue: item.expiryDate ?? Date())
-            _hasExpiry = State(initialValue: item.expiryDate != nil)
+            _expiry = State(initialValue: ItemExpiryDraft(existingDate: item.expiryDate))
             _janCode = State(initialValue: item.janCode)
             _selectedBagId = State(initialValue: item.bag?.id)
             _locationNote = State(initialValue: item.locationNote ?? "")
@@ -86,8 +84,9 @@ struct ItemFormSheet: View {
                     )
                 )
                 if let date = prefill.expiryDate {
-                    _expiryDate = State(initialValue: date)
-                    _hasExpiry = State(initialValue: true)
+                    var draft = ItemExpiryDraft()
+                    draft.propose(date)
+                    _expiry = State(initialValue: draft)
                 }
                 _autofillMessage = State(initialValue: prefill.message)
             }
@@ -101,7 +100,7 @@ struct ItemFormSheet: View {
 
     private var isValid: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && quantity > 0
-            && (design != .refreshed || measureDraft.valid)
+            && !expiry.isChoosing && (design != .refreshed || measureDraft.valid)
     }
 
     private var currentFamily: Family? {
@@ -193,8 +192,7 @@ struct ItemFormSheet: View {
             .sheet(isPresented: $showOCRCamera) {
                 OCRCameraView { detectedDate in
                     if let date = detectedDate {
-                        expiryDate = date
-                        hasExpiry = true
+                        expiry.propose(date)
                         showAutofill(L10n.string("パッケージから賞味期限を読み取りました"))
                     }
                 }
@@ -347,58 +345,37 @@ struct ItemFormSheet: View {
 
     private var quantityAndExpiry: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    fieldLabel("数量")
-                    HStack(spacing: 4) {
-                        stepButton(symbol: "minus", label: "1つ減らす") {
-                            if quantity > 1 { quantity -= 1 }
-                        }
-                        .disabled(quantity <= 1)
-                        TextField("", value: $quantity, format: .number)
-                            .keyboardType(.numberPad)
-                            .focused($focusedField, equals: .quantity)
-                            .multilineTextAlignment(.center)
-                            .font(.system(.title3, design: .rounded, weight: .bold))
-                            .monospacedDigit()
-                            .frame(maxWidth: .infinity)
-                            .onChange(of: quantity) { _, newValue in
-                                if newValue < 1 { quantity = 1 }
-                                if newValue > 9999 { quantity = 9999 }
-                            }
-                        stepButton(symbol: "plus", label: "1つ増やす") {
-                            if quantity < 9999 { quantity += 1 }
-                        }
-                        .disabled(quantity >= 9999)
+            VStack(alignment: .leading, spacing: 8) {
+                fieldLabel("数量")
+                HStack(spacing: 4) {
+                    stepButton(symbol: "minus", label: "1つ減らす") {
+                        if quantity > 1 { quantity -= 1 }
                     }
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: 52)
-                    .background(inputBackground)
+                    .disabled(quantity <= 1)
+                    TextField("", value: $quantity, format: .number)
+                        .keyboardType(.numberPad)
+                        .focused($focusedField, equals: .quantity)
+                        .multilineTextAlignment(.center)
+                        .font(.system(.title3, design: .rounded, weight: .bold))
+                        .monospacedDigit()
+                        .frame(maxWidth: .infinity)
+                        .onChange(of: quantity) { _, newValue in
+                            if newValue < 1 { quantity = 1 }
+                            if newValue > 9999 { quantity = 9999 }
+                        }
+                    stepButton(symbol: "plus", label: "1つ増やす") {
+                        if quantity < 9999 { quantity += 1 }
+                    }
+                    .disabled(quantity >= 9999)
                 }
+                .padding(.horizontal, 4)
+                .frame(minHeight: 52)
+                .background(inputBackground)
+            }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    fieldLabel("賞味期限")
-                    Group {
-                        if hasExpiry {
-                            DatePicker("賞味期限", selection: $expiryDate, displayedComponents: .date)
-                                .labelsHidden()
-                                .datePickerStyle(.compact)
-                        } else {
-                            Button {
-                                hasExpiry = true
-                            } label: {
-                                Text("期限なし")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(AppTheme.inkSecondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                    .background(inputBackground)
-                }
+            VStack(alignment: .leading, spacing: 8) {
+                fieldLabel("賞味期限")
+                ItemExpiryEditor(draft: $expiry)
             }
 
             FlowChips {
@@ -406,9 +383,6 @@ struct ItemFormSheet: View {
                     ChoiceChip(title: "撮影して読み取る", systemImage: "camera", isSelected: false) {
                         openOCRCamera()
                     }
-                }
-                ChoiceChip(title: "期限なし", systemImage: nil, isSelected: !hasExpiry) {
-                    withAnimation(AppTheme.popAnimation) { hasExpiry.toggle() }
                 }
             }
 
@@ -505,60 +479,55 @@ struct ItemFormSheet: View {
 
         let selectedBag = scopedBags.first { $0.id == selectedBagId }
         let family = currentFamily
-        let savedItem: Item
-        let previousIdentity: ReadinessItemIdentity?
+        var savedItem: Item?
+        var previousIdentity: ReadinessItemIdentity?
 
-        switch mode {
-        case .add:
-            let category =
-                selectedCategory
-                ?? ItemCategoryInference.category(
-                    forName: trimmedName,
-                    productCategory: productCategoryHint
+        guard InventoryStore.change(modelContext, family: family, changing: { journal in
+            switch mode {
+            case .add:
+                let category =
+                    selectedCategory
+                    ?? ItemCategoryInference.category(
+                        forName: trimmedName,
+                        productCategory: productCategoryHint
+                    )
+                let newItem = Item(
+                    name: trimmedName,
+                    janCode: normalizedJANCode,
+                    quantity: quantity,
+                    expiryDate: expiry.confirmedDate,
+                    locationNote: trimmedNote.isEmpty ? nil : trimmedNote,
+                    category: category?.rawValue
                 )
-            let newItem = Item(
-                name: trimmedName,
-                janCode: normalizedJANCode,
-                quantity: quantity,
-                expiryDate: hasExpiry ? expiryDate : nil,
-                locationNote: trimmedNote.isEmpty ? nil : trimmedNote,
-                category: category?.rawValue
-            )
-            newItem.bag = selectedBag
-            newItem.family = family
-            modelContext.insert(newItem)
-            savedItem = newItem
-            previousIdentity = nil
+                let targetFamily = try InventoryStore.familyForAddingItem(in: modelContext, selectedFamily: family)
+                journal.rememberLinks(selectedBag)
+                journal.rememberLinks(targetFamily)
+                newItem.bag = selectedBag
+                newItem.family = targetFamily
+                modelContext.insert(newItem)
+                savedItem = newItem
+                previousIdentity = nil
 
-        case .edit(let item):
-            savedItem = item
-            previousIdentity = item.readinessIdentity
-            item.name = trimmedName
-            item.janCode = normalizedJANCode
-            item.quantity = quantity
-            item.expiryDate = hasExpiry ? expiryDate : nil
-            item.locationNote = trimmedNote.isEmpty ? nil : trimmedNote
-            if let selectedCategory {
-                item.category = selectedCategory.rawValue
+            case .edit(let item):
+                journal.remember(item)
+                journal.rememberLinks(item.bag)
+                journal.rememberLinks(selectedBag)
+                savedItem = item
+                previousIdentity = item.readinessIdentity
+                item.name = trimmedName
+                item.janCode = normalizedJANCode
+                item.quantity = quantity
+                item.expiryDate = expiry.confirmedDate
+                item.locationNote = trimmedNote.isEmpty ? nil : trimmedNote
+                if let selectedCategory {
+                    item.category = selectedCategory.rawValue
+                }
+                item.bag = selectedBag
+                item.markUpdated()
             }
-            item.bag = selectedBag
-            if item.family == nil {
-                item.family = family
-            }
-            item.markUpdated()
-        }
-
-        do {
-            try modelContext.save()
-        } catch {
-            if design == .refreshed {
-                if isAddMode { modelContext.delete(savedItem) }
-                stockSaveError = true
-            }
+        }), let savedItem else {
+            stockSaveError = true
             isSaving = false
-            #if DEBUG
-            print("ローカル保存に失敗: \(error)")
-            #endif
             return
         }
 
@@ -574,20 +543,6 @@ struct ItemFormSheet: View {
                     // Old confirmation remains valid only for the old identity, never for a new item.
                     if identityChanged && measureDraft == initialMeasureDraft { return true }
                     return ledger.setMeasure(measureDraft.result, for: identity)
-                }
-            }
-        }
-
-        NotificationManager.shared.requestReschedule(using: modelContext)
-        if let family {
-            Task {
-                do {
-                    let sharingService = CloudKitFamilySharingService(modelContext: modelContext)
-                    try await sharingService.syncFamilyDataToCloudKit(for: family)
-                } catch {
-                    #if DEBUG
-                    print("CloudKit同期に失敗: \(error)")
-                    #endif
                 }
             }
         }

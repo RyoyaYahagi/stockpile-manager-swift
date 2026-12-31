@@ -19,6 +19,7 @@ final class GoogleDriveLinkManager {
   static let driveScope = "https://www.googleapis.com/auth/drive.file"
 
   private(set) var currentUser: GIDGoogleUser?
+  @ObservationIgnored private var restoreGeneration = UUID()
 
   /// 起動直後の復元が終わるまで true（設定画面でチラつかせないため）
   private(set) var isRestoring = true
@@ -41,6 +42,8 @@ final class GoogleDriveLinkManager {
   /// 前回のサインインを復元する（アプリ再起動後も連携状態を保つ）
   func restorePreviousSignIn() {
     isRestoring = true
+    let generation = UUID()
+    restoreGeneration = generation
     GIDSignIn.sharedInstance.restorePreviousSignIn { [weak self] user, _ in
       // SDK はこのコールバックをメインキューで呼ぶことをヘッダで保証している。
       // GIDGoogleUser は Sendable ではないため Swift 6 の領域分離では通常の方法で
@@ -48,8 +51,9 @@ final class GoogleDriveLinkManager {
       // 競合は起きないため、nonisolated(unsafe) で明示して引き渡す。
       nonisolated(unsafe) let restoredUser = user
       Task { @MainActor [weak self] in
-        self?.currentUser = restoredUser
-        self?.isRestoring = false
+        guard let self, self.restoreGeneration == generation else { return }
+        self.currentUser = restoredUser
+        self.isRestoring = false
       }
     }
   }
@@ -80,17 +84,20 @@ final class GoogleDriveLinkManager {
 
   /// 現在のユーザーで Drive へスナップショットを送信する（G-04 の送信統合用）。
   /// GIDGoogleUser は Sendable ではないため、呼び出し側に渡さずこの中で書き込みまで行う。
-  func uploadSnapshot(data: Data) async throws {
+  func uploadSnapshot(data: Data, permit: LegacySnapshotSendGate.Permit) async throws {
+    try LegacySnapshotSendGate.require(permit)
     guard let currentUser else {
       throw GoogleDriveUploadError.notSignedIn
     }
-    try await GoogleDriveSnapshotWriter.upload(data: data, user: currentUser)
+    try await GoogleDriveSnapshotWriter.upload(data: data, user: currentUser, permit: permit)
   }
 
   /// 連携解除（アプリ側のサインアウトのみ）
   func signOut() {
+    restoreGeneration = UUID()
     GIDSignIn.sharedInstance.signOut()
     currentUser = nil
+    isRestoring = false
   }
 
   /// サインイン UI の提示元（最前面のビューコントローラ）

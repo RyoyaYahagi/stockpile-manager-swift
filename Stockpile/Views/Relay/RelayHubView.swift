@@ -270,14 +270,17 @@ struct RelayHubView: View {
                 Task {
                     isProcessingPermissionAction = true
                     permissionStore.setKillSwitch(true)
+                    feedbackBanner = .info("この端末でAI連携（MCP）の操作と旧Museへの送信を停止しました。")
                     await coordinator.handleKillSwitchActivated()
+                    if configStore.isPaired, coordinator.lastErrorMessage != nil {
+                        feedbackBanner = .warning("この端末では停止しましたが、連携サーバーへの反映を確認できませんでした。")
+                    }
                     await syncPermissionsToServer()
                     isProcessingPermissionAction = false
-                    feedbackBanner = .info("外部連携をすべて停止し、滞留中の承認待ちコマンドを拒否しました。")
                 }
             }
         } message: {
-            Text("滞留中の承認待ちコマンドもすべて拒否されます。再開するまで AI からの読み取り・書き込みはすべて遮断されます。")
+            Text("AI連携（MCP）からの操作と旧Museの自動・手動送信を停止します。すでに送信済みのデータは取り消せません。")
         }
         .alert("すべての能力を「不可」に戻しますか？", isPresented: $showResetAllConfirmAlert) {
             Button("キャンセル", role: .cancel) {}
@@ -336,7 +339,7 @@ struct RelayHubView: View {
                 Text("緊急停止（キルスイッチ）が有効です")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.red)
-                Text("すべての外部連携・自動適用・承認受付を緊急停止しています。再開するには下の「Step 2: 権限と緊急停止」から解除してください。")
+                Text("AI連携（MCP）からの操作と旧Museへの送信を停止中です。「権限と緊急停止」から解除できます。")
                     .font(.caption)
                     .foregroundStyle(AppTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -802,8 +805,8 @@ struct RelayHubView: View {
 
                 Text(
                     permissionStore.killSwitchEnabled
-                        ? "現在キルスイッチがオンです。すべての読み取り・書き込み操作が拒否されます。"
-                        : "オンにすると外部からの操作を即時遮断し、滞留中の承認待ちコマンドもすべて拒否します。"
+                        ? "現在はAI連携（MCP）からの操作と旧Museへの送信を停止しています。"
+                        : "オンにするとAI連携（MCP）からの操作と旧Museへの送信を止め、承認待ちコマンドを拒否します。"
                 )
                 .font(.caption)
                 .foregroundStyle(AppTheme.inkSecondary)
@@ -1651,30 +1654,48 @@ struct RelayHubView: View {
     }
 
     private func restoreItem(_ item: Item) {
-        TrashRetentionService.restore(item)
-        _ = InventoryStore.saveAndSync(modelContext, family: currentFamily)
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(item)
+            TrashRetentionService.restore(item)
+        }) else {
+            trashFeedbackMessage = L10n.string("変更を保存できませんでした。もう一度お試しください。")
+            return
+        }
         trashFeedbackMessage = "アイテム「\(item.name)」を復元しました。"
     }
 
     private func restoreBag(_ bag: Bag) {
-        TrashRetentionService.restore(bag)
-        _ = InventoryStore.saveAndSync(modelContext, family: currentFamily)
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(bag)
+            TrashRetentionService.restore(bag)
+        }) else {
+            trashFeedbackMessage = L10n.string("変更を保存できませんでした。もう一度お試しください。")
+            return
+        }
         trashFeedbackMessage = "バッグ「\(bag.name)」を復元しました。"
     }
 
     private func restoreCategory(_ category: CustomCategory) {
-        TrashRetentionService.restore(category)
-        _ = InventoryStore.saveAndSync(modelContext, family: currentFamily)
+        guard InventoryStore.change(modelContext, family: currentFamily, changing: { journal in
+            journal.remember(category)
+            TrashRetentionService.restore(category)
+        }) else {
+            trashFeedbackMessage = L10n.string("変更を保存できませんでした。もう一度お試しください。")
+            return
+        }
         trashFeedbackMessage = "カテゴリ「\(category.name)」を復元しました。"
     }
 
     private func purgeExpiredTrash() {
-        let purgedCount = TrashRetentionService.purgeExpiredTrash(
+        guard let purgedCount = TrashRetentionService.purgeExpiredTrashResult(
             in: modelContext,
-            family: currentFamily
-        )
+            family: currentFamily,
+            syncAfterSave: true
+        ) else {
+            trashFeedbackMessage = L10n.string("変更を保存できませんでした。もう一度お試しください。")
+            return
+        }
         if purgedCount > 0 {
-            _ = InventoryStore.saveAndSync(modelContext, family: currentFamily)
             trashFeedbackMessage = "30日を超過したゴミ箱データを \(purgedCount) 件整理しました。"
         } else {
             trashFeedbackMessage = "30日を超過したゴミ箱データはありませんでした。"
